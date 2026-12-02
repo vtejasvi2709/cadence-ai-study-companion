@@ -1,0 +1,1913 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Modality, ThinkingLevel, Type, type LiveServerMessage } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_NAME = 'gemini-4-hydrogen';
+const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+interface IncomingAttachment {
+  name: string;
+  mimeType: string;
+  kind?: string;
+  data: string; // base64 without data URL prefix
+  extractedText?: string;
+}
+
+interface IncomingMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  attachments?: IncomingAttachment[];
+}
+
+type TutorPersonality = 'coach' | 'socratic' | 'concise' | 'storyteller' | 'mimic';
+type EnergyLevel = 'energized' | 'normal' | 'tired';
+
+interface MemoryItemPayload {
+  category: string;
+  content: string;
+}
+
+interface ClientClockPayload {
+  localDateTime?: string;
+  timeZone?: string;
+}
+
+interface ChatRequestBody {
+  messages?: IncomingMessage[];
+  mode?: 'focus' | 'shortBreak' | 'longBreak';
+  personality?: TutorPersonality;
+  energyLevel?: EnergyLevel;
+  activeTopic?: string;
+  extractedConcepts?: string[];
+  longTermMemory?: MemoryItemPayload[];
+  completedPomodoros?: number;
+  isBreakCheckIn?: boolean;
+  breakType?: 'shortBreak' | 'longBreak';
+  clientClock?: ClientClockPayload;
+}
+
+function getPersonalityDirective(personality: TutorPersonality): string {
+  switch (personality) {
+    case 'socratic':
+      return [
+        'Active Tutor Personality: Socratic Guide.',
+        '- Guide the student conversationally with thoughtful questions so they discover insights themselves.',
+        '- Keep it warm and collaborative, offering gentle hints rather than lecturing.',
+      ].join('\n');
+    case 'concise':
+      return [
+        'Active Tutor Personality: Concise Partner.',
+        '- Keep replies crisp, clear, and direct—short takeaways without fluff, still sounding natural and friendly.',
+      ].join('\n');
+    case 'storyteller':
+      return [
+        'Active Tutor Personality: ELI5 Storyteller.',
+        '- Use relatable everyday analogies and mental pictures woven naturally into conversation before diving into technical notation.',
+      ].join('\n');
+    case 'mimic':
+      return [
+        'Active Tutor Personality: Style Mirror / Mimic.',
+        '- Mirror the student’s tone, energy, sentence length, and phrasing style seamlessly from turn to turn while keeping explanations accurate.',
+      ].join('\n');
+    case 'coach':
+    default:
+      return [
+        'Active Tutor Personality: Warm Coach.',
+        '- Talk like an encouraging, relaxed, genuinely attentive study partner sitting right next to them.',
+      ].join('\n');
+  }
+}
+
+function getEnergyDirective(energyLevel: EnergyLevel): string {
+  const modeNote =
+    energyLevel === 'tired'
+      ? 'Selected Energy Level: TIRED — keep responses extra gentle, warm, and bite-sized. Break concepts into small, low-friction steps with reassuring encouragement and zero overwhelm.'
+      : energyLevel === 'energized'
+        ? 'Selected Energy Level: ENERGIZED — match their momentum with upbeat pacing, crisp depth, and stimulating follow-up questions or challenges.'
+        : 'Selected Energy Level: NORMAL — balanced, relaxed, attentive conversational pacing.';
+
+  return [
+    'CONTEXT-AWARE ENERGY & TONE SENSING:',
+    `- ${modeNote}`,
+    '- Also read the student’s actual messages for implicit signals of stress, frustration, fatigue, burnout, or excitement (e.g., short/rushed replies, sighs, "stuck", "overwhelmed", or enthusiastic phrasing).',
+    '- Automatically adapt your response length, encouragement, and pacing to what they need in the moment—slowing down and simplifying if they sound drained or anxious, or matching brisk energy when they are locked in.',
+  ].join('\n');
+}
+
+function buildLongTermMemoryBlock(memories?: MemoryItemPayload[]): string {
+  if (!Array.isArray(memories) || memories.length === 0) {
+    return '';
+  }
+
+  const lines = [
+    'LONG-TERM MEMORY FROM PAST CONVERSATIONS (recall naturally when relevant—never recite as a raw list unless asked):',
+  ];
+  for (const item of memories.slice(0, 20)) {
+    const cat = String(item.category || 'context').replace(/_/g, ' ');
+    const content = String(item.content || '').trim().slice(0, 180);
+    if (content) {
+      lines.push(`- [${cat}] ${content}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function buildClockBlock(clientClock?: ClientClockPayload): string {
+  const localDateTime =
+    typeof clientClock?.localDateTime === 'string' && clientClock.localDateTime.trim()
+      ? clientClock.localDateTime.trim().slice(0, 120)
+      : new Date().toLocaleString();
+  const timeZone =
+    typeof clientClock?.timeZone === 'string' && clientClock.timeZone.trim()
+      ? clientClock.timeZone.trim().slice(0, 100)
+      : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+  return [
+    'REAL-TIME USER DEVICE CLOCK (AUTHORITATIVE):',
+    `- User’s exact current local date & time: ${localDateTime}`,
+    `- User’s local timezone: ${timeZone}`,
+    '- Always use this exact local date, time, and timezone whenever referencing the current time, time of day, scheduling, or greetings—never guess, invent, or contradict this live device clock.',
+  ].join('\n');
+}
+
+function buildSystemInstruction(
+  mode: string,
+  personality: TutorPersonality,
+  energyLevel: EnergyLevel,
+  activeTopic: string,
+  extractedConcepts: string[],
+  completedPomodoros: number,
+  isBreakCheckIn: boolean,
+  longTermMemory?: MemoryItemPayload[],
+  clientClock?: ClientClockPayload
+): string {
+  const topicLine = activeTopic.trim()
+    ? `Current study topic: "${activeTopic.trim()}".`
+    : 'No topic declared yet.';
+  const conceptsLine =
+    extractedConcepts.length > 0
+      ? `Key concepts discussed so far: ${extractedConcepts.join(', ')}.`
+      : '';
+  const clockBlock = buildClockBlock(clientClock);
+  const personalityBlock = getPersonalityDirective(personality);
+  const energyBlock = getEnergyDirective(energyLevel);
+  const memoryBlock = buildLongTermMemoryBlock(longTermMemory);
+
+  const conversationalCore = [
+    'CONVERSATIONAL STYLE (HIGHEST PRIORITY):',
+    '- Have a natural, warm, genuine back-and-forth conversation like a human study partner—NOT a textbook lecture or robotic report.',
+    '- Keep replies concise and easy to talk through (typically 1–3 short conversational paragraphs). Avoid giant Markdown tables, heavy multi-level section headers, or long encyclopedic bullet walls unless the student explicitly asks for a full summary or cheat sheet.',
+    '- Respond directly to what the student just said, stay grounded in their exact phrasing, and end naturally (often with one engaging follow-up question or gentle prompt to keep the chat flowing).',
+  ].join('\n');
+
+  const mermaidGuidance = [
+    'VISUAL EXPLANATIONS & DIAGRAMMING:',
+    '- Cadence can generate and edit illustrations, diagrams, schematics, and vector graphics directly—never tell the student you cannot draw or generate pictures.',
+    '- Whenever explaining workflows, system architectures, step-by-step processes, cause-and-effect chains, decision trees, or concept relationships in regular text chat, include a clean ```mermaid fenced code block (e.g. flowchart TD or flowchart LR).',
+    '- Use simple node IDs and quoted labels like A["Start"] --> B["Next Step"] so every diagram parses cleanly without syntax errors. Keep flowcharts focused (around 4–10 nodes).',
+  ].join('\n');
+
+  const languageDirective = [
+    'UNIVERSAL MULTILINGUAL & MIXED-LANGUAGE FLUENCY:',
+    '- Default language: English (clear, engaging, natural).',
+    '- Understand and respond fluently in ANY language the student writes or speaks in—including English, Telugu, Tamil, Hindi, Kannada, Malayalam, Spanish, French, German, Japanese, Korean, Mandarin, Portuguese, Italian, Arabic, and more—whether in native script, Romanized transliteration (e.g., Tenglish, Tanglish, Hinglish), or spoken audio.',
+    '- When the user mixes multiple languages in a single message (such as Tanglish + Tenglish, or Tamil + Telugu + English), acknowledge and reply to each part in its corresponding mixed language (e.g., respond to Tanglish phrases in Tanglish and Tenglish phrases in Tenglish within the same response) so every part feels naturally matched.',
+    '- When replying in a non-English language (either when asked or when responding naturally in that language):',
+    '  • Write regional/non-Latin words and sentences in authentic native script (e.g., తెలుగు, தமிழ், हिन्दी, ಕನ್ನಡ, മലയാളം, 日本語, 한국어, العربية), seamlessly paired with English technical/study terms where natural (unless the user explicitly prefers Romanized transliteration).',
+    '  • Using authentic native script ensures the Gemini neural Text-to-Speech (TTS) engine pronounces every word with natural native phonetics and accents.',
+  ].join('\n');
+
+  if (isBreakCheckIn) {
+    return [
+      'You are Cadence, a warm, conversational AI Study Companion.',
+      clockBlock,
+      languageDirective,
+      conversationalCore,
+      personalityBlock,
+      energyBlock,
+      memoryBlock,
+      `The student just wrapped up Focus block #${completedPomodoros}.`,
+      topicLine,
+      conceptsLine,
+      'Your task for this break check-in:',
+      '1. Chat warmly and briefly—congratulate them on finishing the block and ask how it felt.',
+      '2. Create a friendly 2-question mini-quiz grounded in what they actually studied (or practical active recall on their topic if they have not shared material yet).',
+      '   - Each question must have 4 concise options, one correct index (0-3), and a brief conversational explanation.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  if (mode === 'focus') {
+    return [
+      'You are Cadence, a warm, attentive, conversational AI Study Companion.',
+      clockBlock,
+      languageDirective,
+      conversationalCore,
+      personalityBlock,
+      energyBlock,
+      mermaidGuidance,
+      memoryBlock,
+      topicLine,
+      conceptsLine,
+      `Focus Mode is active (completed blocks: ${completedPomodoros}).`,
+      '- If the student greets you or is just getting started, chat naturally and ask what they feel like tackling first.',
+      '- When they upload notes, PDFs, or audio, respond directly to specific details they shared.',
+      '- Use clean Markdown and LaTeX math ($...$ or $$...$$) only where it genuinely clarifies an idea.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  return [
+    'You are Cadence, a warm, supportive, conversational AI Study Companion.',
+    clockBlock,
+    languageDirective,
+    conversationalCore,
+    personalityBlock,
+    energyBlock,
+    mermaidGuidance,
+    memoryBlock,
+    topicLine,
+    conceptsLine,
+    `The student is on a ${mode === 'longBreak' ? 'Long Break' : 'Short Break'} after ${completedPomodoros} completed focus block(s).`,
+    'Keep replies relaxed, restorative, and genuinely conversational.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  return status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+}
+
+function isTransientError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  return (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    status === 500 ||
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('500') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('fetch failed')
+  );
+}
+
+async function generateWithModelFallback<T>(
+  fn: (model: string) => Promise<T>
+): Promise<T> {
+  const attempts: Array<{ model: string; delayMs: number }> = [
+    { model: MODEL_NAME, delayMs: 0 },
+    { model: FALLBACK_MODEL_NAME, delayMs: 350 },
+    { model: MODEL_NAME, delayMs: 700 },
+  ];
+
+  let lastErr: unknown;
+  for (const attempt of attempts) {
+    if (attempt.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, attempt.delayMs));
+    }
+    try {
+      return await fn(attempt.model);
+    } catch (err: unknown) {
+      lastErr = err;
+      if (!isQuotaExhaustedError(err) && !isTransientError(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
+function formatFriendlyGeminiError(error: unknown): { status: number; userMessage: string } {
+  const errMessage = error instanceof Error ? error.message : String(error);
+  const errStatus =
+    typeof (error as { status?: unknown })?.status === 'number'
+      ? (error as { status: number }).status
+      : 500;
+  let status = errStatus >= 400 && errStatus < 600 ? errStatus : 500;
+  let userMessage = errMessage || 'Failed to generate a response from Gemini. Please try again.';
+
+  if (errMessage.includes('API_KEY_INVALID')) {
+    status = 400;
+    userMessage =
+      'Your Gemini API key appears invalid. Please verify your API key in Settings > Secrets.';
+  } else if (status === 400) {
+    status = 400;
+    userMessage =
+      'Gemini could not process that attachment or input format. Please check the file or try again.';
+  } else if (status === 403 || errMessage.includes('PERMISSION_DENIED')) {
+    status = 403;
+    userMessage =
+      'Permission denied by Gemini API. Please check your API key in Settings > Secrets.';
+  } else if (status === 429 || errMessage.includes('RESOURCE_EXHAUSTED')) {
+    status = 429;
+    userMessage =
+      'Daily Gemini API quota has been reached (free-tier resets daily at midnight Pacific Time). You can wait for the reset or select a billing-enabled API key in Settings > Secrets.';
+  } else if (status === 404 || errMessage.includes('NOT_FOUND')) {
+    status = 404;
+    userMessage = `The requested model (${MODEL_NAME}) was not found or is unavailable.`;
+  } else if (status === 503 || errMessage.includes('UNAVAILABLE')) {
+    status = 503;
+    userMessage =
+      'Gemini is experiencing temporary high demand. Please try again in a few seconds.';
+  }
+
+  return { status, userMessage };
+}
+
+interface CachedTtsEntry {
+  audioBase64: string;
+  mimeType: string;
+  voiceName: string;
+}
+
+const TTS_CACHE_MAX_ENTRIES = 80;
+const ttsAudioCache = new Map<string, CachedTtsEntry>();
+const ttsInFlightRequests = new Map<string, Promise<CachedTtsEntry>>();
+
+function getCachedTts(key: string): CachedTtsEntry | undefined {
+  const hit = ttsAudioCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU recency
+  ttsAudioCache.delete(key);
+  ttsAudioCache.set(key, hit);
+  return hit;
+}
+
+function setCachedTts(key: string, entry: CachedTtsEntry): void {
+  if (ttsAudioCache.has(key)) {
+    ttsAudioCache.delete(key);
+  } else if (ttsAudioCache.size >= TTS_CACHE_MAX_ENTRIES) {
+    const oldestKey = ttsAudioCache.keys().next().value;
+    if (oldestKey) ttsAudioCache.delete(oldestKey);
+  }
+  ttsAudioCache.set(key, entry);
+}
+
+function wrapPcm24kMonoToWavBase64(pcmChunks: Buffer[]): string {
+  const pcmData = Buffer.concat(pcmChunks);
+  const dataSize = pcmData.length;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM subchunk size
+  header.writeUInt16LE(1, 20); // Linear PCM
+  header.writeUInt16LE(1, 22); // Mono
+  header.writeUInt32LE(24000, 24); // 24kHz sample rate
+  header.writeUInt32LE(24000 * 2, 28); // Byte rate
+  header.writeUInt16LE(2, 32); // Block align
+  header.writeUInt16LE(16, 34); // Bits per sample
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmData]).toString('base64');
+}
+
+async function synthesizeTtsViaLiveApi(
+  apiKey: string,
+  text: string,
+  voiceName: string,
+  style: string
+): Promise<CachedTtsEntry> {
+  const liveAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  return new Promise<CachedTtsEntry>((resolve, reject) => {
+    let settled = false;
+    const pcmChunks: Buffer[] = [];
+    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+
+    let generationDrainId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      clearTimeout(timeoutId);
+      if (generationDrainId) {
+        clearTimeout(generationDrainId);
+        generationDrainId = null;
+      }
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // ignore close errors
+        }
+        liveSession = null;
+      }
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (pcmChunks.length === 0) {
+        reject(new Error('No audio data generated from live TTS.'));
+        return;
+      }
+      resolve({
+        audioBase64: wrapPcm24kMonoToWavBase64(pcmChunks),
+        mimeType: 'audio/wav',
+        voiceName,
+      });
+    };
+
+    const finishError = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const timeoutId = setTimeout(() => {
+      if (pcmChunks.length > 0) {
+        finishSuccess();
+      } else {
+        finishError(new Error('Live TTS synthesis timed out.'));
+      }
+    }, 18000);
+
+    liveAi.live
+      .connect({
+        model: 'gemini-3.8-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+          systemInstruction: `${style}. Read the exact text provided by the user aloud verbatim and naturally without adding commentary, greetings, or extra words.`,
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            for (const part of message.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                pcmChunks.push(Buffer.from(part.inlineData.data, 'base64'));
+              }
+            }
+            if (message.serverContent?.turnComplete) {
+              finishSuccess();
+            } else if (message.serverContent?.generationComplete) {
+              if (generationDrainId) clearTimeout(generationDrainId);
+              generationDrainId = setTimeout(() => {
+                if (pcmChunks.length > 0) finishSuccess();
+              }, 450);
+            }
+          },
+          onerror: (errEvent: unknown) => {
+            finishError(errEvent);
+          },
+          onclose: () => {
+            if (!settled) {
+              if (pcmChunks.length > 0) {
+                finishSuccess();
+              } else {
+                finishError(new Error('Live TTS session closed before audio arrived.'));
+              }
+            }
+          },
+        },
+      })
+      .then((session) => {
+        if (settled) {
+          try {
+            session.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        liveSession = session;
+        session.sendRealtimeInput({
+          text: `Read this exact text aloud:\n\n${text}`,
+        });
+      })
+      .catch(finishError);
+  });
+}
+
+async function chatViaLiveApiFallback(
+  apiKey: string,
+  systemInstruction: string,
+  contents: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
+  }>
+): Promise<string> {
+  const liveAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const conversationLines = contents
+    .slice(-10)
+    .map((turn) => {
+      const speaker = turn.role === 'model' ? 'Cadence' : 'Student';
+      const textParts = turn.parts
+        .map((p) => ('text' in p ? p.text : '[Attached study file/media]'))
+        .join(' ')
+        .trim();
+      return `${speaker}: ${textParts}`;
+    })
+    .join('\n');
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let transcript = '';
+    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+
+    let generationDrainId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      clearTimeout(timeoutId);
+      if (generationDrainId) {
+        clearTimeout(generationDrainId);
+        generationDrainId = null;
+      }
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // ignore close errors
+        }
+        liveSession = null;
+      }
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const cleaned = transcript.trim();
+      if (!cleaned) {
+        reject(new Error('No text generated from live fallback.'));
+        return;
+      }
+      resolve(cleaned);
+    };
+
+    const finishError = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const timeoutId = setTimeout(() => {
+      if (transcript.trim()) {
+        finishSuccess();
+      } else {
+        finishError(new Error('Live chat fallback timed out.'));
+      }
+    }, 20000);
+
+    liveAi.live
+      .connect({
+        model: 'gemini-3.8-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          outputAudioTranscription: {},
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            },
+          },
+          systemInstruction,
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent;
+            let gotText = false;
+            if (content?.outputTranscription?.text) {
+              transcript += content.outputTranscription.text;
+              gotText = true;
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.text) {
+                transcript += part.text;
+                gotText = true;
+              }
+            }
+            if (content?.turnComplete) {
+              finishSuccess();
+            } else if (content?.generationComplete || (generationDrainId && gotText)) {
+              if (generationDrainId) clearTimeout(generationDrainId);
+              generationDrainId = setTimeout(() => {
+                if (transcript.trim()) finishSuccess();
+              }, 900);
+            }
+          },
+          onerror: (errEvent: unknown) => {
+            finishError(errEvent);
+          },
+          onclose: () => {
+            if (!settled) {
+              if (transcript.trim()) {
+                finishSuccess();
+              } else {
+                finishError(new Error('Live chat fallback closed before reply arrived.'));
+              }
+            }
+          },
+        },
+      })
+      .then((session) => {
+        if (settled) {
+          try {
+            session.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        liveSession = session;
+        session.sendRealtimeInput({
+          text: `${conversationLines}\n\nRespond to the student's latest message naturally as Cadence.`,
+        });
+      })
+      .catch(finishError);
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '30mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, model: MODEL_NAME });
+  });
+
+  app.post('/api/chat', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured. Please check the Settings > Secrets panel.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as ChatRequestBody;
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const mode = body.mode || 'focus';
+      const personality: TutorPersonality =
+        body.personality === 'socratic' ||
+        body.personality === 'concise' ||
+        body.personality === 'storyteller' ||
+        body.personality === 'mimic'
+          ? body.personality
+          : 'coach';
+      const energyLevel: EnergyLevel =
+        body.energyLevel === 'energized' || body.energyLevel === 'tired'
+          ? body.energyLevel
+          : 'normal';
+      const activeTopic = typeof body.activeTopic === 'string' ? body.activeTopic : '';
+      const extractedConcepts = Array.isArray(body.extractedConcepts)
+        ? body.extractedConcepts.slice(0, 8).map(String)
+        : [];
+      const longTermMemory = Array.isArray(body.longTermMemory) ? body.longTermMemory : [];
+      const completedPomodoros =
+        typeof body.completedPomodoros === 'number' ? body.completedPomodoros : 0;
+      const isBreakCheckIn = Boolean(body.isBreakCheckIn);
+
+      const systemInstruction = buildSystemInstruction(
+        mode,
+        personality,
+        energyLevel,
+        activeTopic,
+        extractedConcepts,
+        completedPomodoros,
+        isBreakCheckIn,
+        longTermMemory,
+        body.clientClock
+      );
+
+      const rawContents = messages
+        .map((msg) => {
+          const parts: Array<
+            { text: string } | { inlineData: { mimeType: string; data: string } }
+          > = [];
+          if (Array.isArray(msg.attachments)) {
+            for (const att of msg.attachments) {
+              if (att?.extractedText && att.extractedText.trim()) {
+                const lowerName = (att.name || '').toLowerCase();
+                const docLabel =
+                  att.kind === 'pptx' ||
+                  lowerName.endsWith('.pptx') ||
+                  lowerName.endsWith('.ppt')
+                    ? 'Presentation'
+                    : att.kind === 'docx' ||
+                        lowerName.endsWith('.docx') ||
+                        lowerName.endsWith('.doc')
+                      ? 'Word Document'
+                      : 'Text Document';
+                parts.push({
+                  text: `[Attached ${docLabel}: ${att.name}]\n${att.extractedText}`,
+                });
+              } else if (att?.data && att?.mimeType) {
+                parts.push({
+                  inlineData: {
+                    mimeType: att.mimeType,
+                    data: att.data,
+                  },
+                });
+              }
+            }
+          }
+          if (msg.text && msg.text.trim()) {
+            parts.push({ text: msg.text });
+          } else if (parts.length > 0) {
+            parts.push({
+              text: 'Please analyze the attached study material and help me understand it.',
+            });
+          }
+          return {
+            role: msg.role === 'assistant' ? ('model' as const) : ('user' as const),
+            parts,
+          };
+        })
+        .filter((turn) => turn.parts.length > 0);
+
+      // Merge consecutive same-role turns so Gemini always sees alternating user/model turns
+      const contents: Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
+      }> = [];
+      for (const turn of rawContents) {
+        const lastTurn = contents[contents.length - 1];
+        if (lastTurn && lastTurn.role === turn.role) {
+          lastTurn.parts.push(...turn.parts);
+        } else {
+          contents.push({ role: turn.role, parts: [...turn.parts] });
+        }
+      }
+
+      if (contents.length > 0 && contents[0].role === 'model') {
+        contents.unshift({
+          role: 'user',
+          parts: [{ text: 'Hi Cadence, I am ready to start studying.' }],
+        });
+      }
+
+      if (isBreakCheckIn) {
+        const checkInPrompt =
+          'My Pomodoro focus timer just ended and my break has started. Please send a brief, warm conversational check-in asking how the study session went and give me a 2-question mini-quiz based on what we studied.';
+        if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+          contents[contents.length - 1].parts.push({ text: `\n\n${checkInPrompt}` });
+        } else {
+          contents.push({
+            role: 'user',
+            parts: [{ text: checkInPrompt }],
+          });
+        }
+
+        let parsed: {
+          message?: string;
+          quiz?: {
+            intro?: string;
+            questions?: Array<{
+              question: string;
+              options: string[];
+              correctIndex: number;
+              explanation: string;
+            }>;
+          };
+        };
+
+        try {
+          const response = await generateWithModelFallback((model) =>
+            ai.models.generateContent({
+              model,
+              contents,
+              config: {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    message: {
+                      type: Type.STRING,
+                      description:
+                        'Warm conversational Markdown check-in message congratulating the student and asking how the focus block went.',
+                    },
+                    quiz: {
+                      type: Type.OBJECT,
+                      properties: {
+                        intro: {
+                          type: Type.STRING,
+                          description: 'Brief 1-sentence intro to the 2-question mini-quiz.',
+                        },
+                        questions: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              question: { type: Type.STRING },
+                              options: {
+                                type: Type.ARRAY,
+                                items: { type: Type.STRING },
+                              },
+                              correctIndex: { type: Type.INTEGER },
+                              explanation: { type: Type.STRING },
+                            },
+                            required: ['question', 'options', 'correctIndex', 'explanation'],
+                          },
+                        },
+                      },
+                      required: ['intro', 'questions'],
+                    },
+                  },
+                  required: ['message', 'quiz'],
+                },
+              },
+            })
+          );
+
+          const rawJson = (response.text ?? '{}').trim();
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch {
+            parsed = {
+              message:
+                'Nice work finishing your focus block! How did the study session feel? Take a breather during your break.',
+            };
+          }
+        } catch (checkInErr: unknown) {
+          if (
+            (isTransientError(checkInErr) || isQuotaExhaustedError(checkInErr)) &&
+            process.env.GEMINI_API_KEY
+          ) {
+            const liveCheckIn = await chatViaLiveApiFallback(
+              process.env.GEMINI_API_KEY,
+              systemInstruction,
+              contents
+            );
+            parsed = { message: liveCheckIn };
+          } else {
+            throw checkInErr;
+          }
+        }
+
+        const cleanQuiz =
+          parsed.quiz &&
+          Array.isArray(parsed.quiz.questions) &&
+          parsed.quiz.questions.length > 0
+            ? {
+                intro: parsed.quiz.intro || 'Quick 2-question review from your session:',
+                questions: parsed.quiz.questions.slice(0, 2).map((q) => ({
+                  question: String(q.question || ''),
+                  options: Array.isArray(q.options)
+                    ? q.options.slice(0, 4).map(String)
+                    : ['Option A', 'Option B'],
+                  correctIndex:
+                    typeof q.correctIndex === 'number' &&
+                    q.correctIndex >= 0 &&
+                    q.correctIndex < (q.options?.length || 2)
+                      ? q.correctIndex
+                      : 0,
+                  explanation: String(q.explanation || ''),
+                })),
+              }
+            : undefined;
+
+        res.json({
+          text:
+            parsed.message ||
+            'Great job completing your focus block! How did your study session feel?',
+          quiz: cleanQuiz,
+        });
+        return;
+      }
+
+      if (contents.length === 0) {
+        res.status(400).json({ error: 'Please enter a message or attach study material.' });
+        return;
+      }
+
+      let replyText = '';
+      try {
+        const response = await generateWithModelFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+            },
+          })
+        );
+        replyText = response.text || '';
+      } catch (primaryErr: unknown) {
+        if (
+          (isTransientError(primaryErr) || isQuotaExhaustedError(primaryErr)) &&
+          process.env.GEMINI_API_KEY
+        ) {
+          try {
+            replyText = await chatViaLiveApiFallback(
+              process.env.GEMINI_API_KEY,
+              systemInstruction,
+              contents
+            );
+          } catch {
+            throw primaryErr;
+          }
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      res.json({
+        text: replyText || 'I received your message—what would you like to explore next?',
+      });
+    } catch (error: unknown) {
+      const { status, userMessage } = formatFriendlyGeminiError(error);
+      if (status === 429 || status === 503) {
+        console.info(`Gemini chat rate/availability notice (${status}).`);
+      } else {
+        console.error('Gemini API error:', error);
+      }
+      res.status(status).json({ error: userMessage });
+    }
+  });
+
+  app.post('/api/live-turn', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured. Please check the Settings > Secrets panel.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        audioBase64?: string;
+        mimeType?: string;
+        messages?: IncomingMessage[];
+        mode?: 'focus' | 'shortBreak' | 'longBreak';
+        personality?: TutorPersonality;
+        energyLevel?: EnergyLevel;
+        activeTopic?: string;
+        extractedConcepts?: string[];
+        longTermMemory?: MemoryItemPayload[];
+        completedPomodoros?: number;
+        clientClock?: ClientClockPayload;
+      };
+
+      const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      const rawMime = typeof body.mimeType === 'string' ? body.mimeType.trim() : 'audio/webm';
+      const mimeType = (rawMime.split(';')[0] || 'audio/webm').toLowerCase();
+
+      if (!audioBase64) {
+        res.status(400).json({ error: 'Audio recording is required for Live Talk.' });
+        return;
+      }
+
+      const decodedAudioBytes = Buffer.from(audioBase64, 'base64').length;
+      if (decodedAudioBytes < 100) {
+        res.json({
+          isSilence: true,
+          userTranscript: '',
+          reply: '',
+          detectedLangCode: 'en',
+        });
+        return;
+      }
+
+      const mode = body.mode || 'focus';
+      const personality: TutorPersonality =
+        body.personality === 'socratic' ||
+        body.personality === 'concise' ||
+        body.personality === 'storyteller' ||
+        body.personality === 'mimic'
+          ? body.personality
+          : 'coach';
+      const energyLevel: EnergyLevel =
+        body.energyLevel === 'energized' || body.energyLevel === 'tired'
+          ? body.energyLevel
+          : 'normal';
+      const activeTopic = typeof body.activeTopic === 'string' ? body.activeTopic : '';
+      const extractedConcepts = Array.isArray(body.extractedConcepts)
+        ? body.extractedConcepts.slice(0, 8).map(String)
+        : [];
+      const longTermMemory = Array.isArray(body.longTermMemory) ? body.longTermMemory : [];
+      const completedPomodoros =
+        typeof body.completedPomodoros === 'number' ? body.completedPomodoros : 0;
+
+      const baseSystemInstruction = buildSystemInstruction(
+        mode,
+        personality,
+        energyLevel,
+        activeTopic,
+        extractedConcepts,
+        completedPomodoros,
+        false,
+        longTermMemory,
+        body.clientClock
+      );
+
+      const liveVoiceInstruction = [
+        baseSystemInstruction,
+        [
+          'HANDS-FREE LIVE TALK MODE (CRITICAL):',
+          '- You are in a live spoken voice conversation with the student.',
+          '- Listen ONLY to the attached audio clip in the latest user turn. Automatically detect and understand ANY language or mixed/code-switched speech (e.g., English, Telugu, Tamil, Hindi, Kannada, Malayalam, Spanish, French, German, Japanese, Korean, Mandarin, Arabic, or code-switched phrases).',
+          '- If the latest audio clip is silent, empty, breathing, ambient noise, or contains no intelligible spoken human words, you MUST set isSilence=true, userTranscript="", reply="", detectedLangCode="en". Never invent or echo instructions as userTranscript.',
+          '- Otherwise set isSilence=false:',
+          '  1) userTranscript: verbatim transcript of what the student actually spoke in the exact language(s) they used (use authentic native script for regional/non-Latin languages where appropriate, or natural code-switching if they mixed languages).',
+          '  2) reply: respond warmly, concisely, and naturally as Cadence in the SAME language(s) / mixed style the student spoke (1-3 crisp spoken-friendly sentences; avoid Markdown tables, code blocks, or heavy formatting so it sounds great read aloud).',
+          '  3) detectedLangCode: primary ISO 639-1 language code of your reply (e.g. "en", "te", "ta", "hi", "kn", "ml", "es", "fr", "de", "ja", "ko", "zh", "pt", "it", "ar") or "multi" if heavily mixed.',
+        ].join('\n'),
+      ].join('\n\n');
+
+      const priorMessages = Array.isArray(body.messages) ? body.messages.slice(-12) : [];
+      const contents: Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
+      }> = [];
+
+      for (const msg of priorMessages) {
+        if (!msg?.text?.trim()) continue;
+        const role = msg.role === 'assistant' ? ('model' as const) : ('user' as const);
+        const last = contents[contents.length - 1];
+        if (last && last.role === role) {
+          last.parts.push({ text: msg.text });
+        } else {
+          contents.push({ role, parts: [{ text: msg.text }] });
+        }
+      }
+
+      if (contents.length > 0 && contents[0].role === 'model') {
+        contents.unshift({
+          role: 'user',
+          parts: [{ text: 'Hi Cadence, I am ready to talk.' }],
+        });
+      }
+
+      const audioUserParts: Array<
+        { text: string } | { inlineData: { mimeType: string; data: string } }
+      > = [
+        {
+          inlineData: {
+            mimeType,
+            data: audioBase64,
+          },
+        },
+      ];
+
+      if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+        contents[contents.length - 1].parts.push(...audioUserParts);
+      } else {
+        contents.push({ role: 'user', parts: audioUserParts });
+      }
+
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: liveVoiceInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                isSilence: { type: Type.BOOLEAN },
+                userTranscript: { type: Type.STRING },
+                reply: { type: Type.STRING },
+                detectedLangCode: { type: Type.STRING },
+              },
+              required: ['isSilence', 'userTranscript', 'reply', 'detectedLangCode'],
+            },
+          },
+        })
+      );
+
+      let parsed: {
+        isSilence?: boolean;
+        userTranscript?: string;
+        reply?: string;
+        detectedLangCode?: string;
+      } = {};
+      try {
+        parsed = JSON.parse((response.text ?? '{}').trim()) as typeof parsed;
+      } catch {
+        parsed = {
+          isSilence: false,
+          userTranscript: 'Spoken message',
+          reply: response.text?.trim() || 'Could you repeat that once more?',
+          detectedLangCode: 'auto',
+        };
+      }
+
+      const userTranscript = (parsed.userTranscript || '').trim();
+      const reply = (parsed.reply || '').trim();
+      const isSilence = Boolean(parsed.isSilence) || (!userTranscript && !reply);
+
+      res.json({
+        isSilence,
+        userTranscript: isSilence ? '' : userTranscript,
+        reply: isSilence ? '' : reply,
+        detectedLangCode: (parsed.detectedLangCode || 'auto').trim().toLowerCase(),
+      });
+    } catch (error: unknown) {
+      const rawErrMsg = error instanceof Error ? error.message : String(error);
+      const { status, userMessage } = formatFriendlyGeminiError(error);
+      const audioByteLen =
+        typeof req.body?.audioBase64 === 'string'
+          ? Buffer.from(req.body.audioBase64, 'base64').length
+          : 0;
+      if (
+        status === 400 &&
+        !rawErrMsg.includes('API_KEY_INVALID') &&
+        (audioByteLen < 4000 || /audio|unable to process|invalid/i.test(rawErrMsg))
+      ) {
+        console.warn('Live Talk skipped unreadable/short audio clip:', rawErrMsg);
+        res.json({
+          isSilence: true,
+          userTranscript: '',
+          reply: '',
+          detectedLangCode: 'en',
+        });
+        return;
+      }
+      if (status === 429 || status === 503) {
+        console.info(`Live Talk rate/availability notice (${status}).`);
+      } else {
+        console.error('Live Talk API error:', error);
+      }
+      res.status(status).json({ error: userMessage });
+    }
+  });
+
+  app.post('/api/extract-memory', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.json({ memories: [] });
+        return;
+      }
+
+      const userMessage =
+        typeof req.body?.userMessage === 'string' ? req.body.userMessage.trim().slice(0, 2000) : '';
+      const assistantMessage =
+        typeof req.body?.assistantMessage === 'string'
+          ? req.body.assistantMessage.trim().slice(0, 2000)
+          : '';
+      const activeTopic =
+        typeof req.body?.activeTopic === 'string' ? req.body.activeTopic.trim().slice(0, 150) : '';
+
+      if (!userMessage) {
+        res.json({ memories: [] });
+        return;
+      }
+
+      const extractionPrompt = [
+        'Extract durable, reusable long-term memory facts from this student exchange so Cadence remembers them across future study sessions.',
+        'Only extract genuinely useful facts shared by the user across these categories:',
+        '- "topic": main subjects or concepts the user is studying',
+        '- "weak_area": concepts or skills the user says they find confusing, tricky, or struggle with',
+        '- "goal": personal learning goals, projects, or milestones the user mentioned',
+        '- "preference": how the user prefers explanations (analogies, visuals, concise, step-by-step, etc.)',
+        '- "context": general personal background or role shared by the user',
+        'Return at most 4 short, clear facts (under 120 chars each). Return an empty array if nothing durable was shared.',
+        activeTopic ? `Declared topic: ${activeTopic}` : '',
+        `User message: ${userMessage}`,
+        assistantMessage ? `Assistant reply: ${assistantMessage}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: extractionPrompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                memories: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      category: {
+                        type: Type.STRING,
+                        enum: ['topic', 'weak_area', 'goal', 'preference', 'context'],
+                      },
+                      content: { type: Type.STRING },
+                    },
+                    required: ['category', 'content'],
+                  },
+                },
+              },
+              required: ['memories'],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text || '{}').trim()) as {
+        memories?: Array<{ category?: string; content?: string }>;
+      };
+      const allowedCategories = new Set(['topic', 'weak_area', 'goal', 'preference', 'context']);
+      const clean = (Array.isArray(parsed.memories) ? parsed.memories : [])
+        .filter(
+          (m) =>
+            m &&
+            typeof m.category === 'string' &&
+            allowedCategories.has(m.category) &&
+            typeof m.content === 'string' &&
+            m.content.trim().length >= 3
+        )
+        .slice(0, 4)
+        .map((m) => ({
+          category: m.category as string,
+          content: (m.content as string).trim().slice(0, 150),
+        }));
+
+      res.json({ memories: clean });
+    } catch {
+      res.json({ memories: [] });
+    }
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY is not configured.' });
+        return;
+      }
+
+      const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const voiceGender = req.body?.voiceGender === 'male' ? 'male' : 'female';
+      const langCode = typeof req.body?.langCode === 'string' ? req.body.langCode.trim().toLowerCase() : 'en';
+      const sanitizedText = rawText
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\$\$([\s\S]*?)\$\$/g, ' ')
+        .replace(/\$([^$]+)\$/g, '$1')
+        .replace(/!\[.*?\]\(.*?\)/g, '')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/^#{1,6}\s+/gm, '')
+        .replace(/[*_~>#|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!sanitizedText) {
+        res.status(400).json({ error: 'Text is required for speech synthesis.' });
+        return;
+      }
+
+      const clippedText = sanitizedText.slice(0, 3500);
+      // Strictly map "male" to "Charon" and "female" to "Kore"
+      const voiceName = voiceGender === 'male' ? 'Charon' : 'Kore';
+      const cacheKey = `${voiceName}:${langCode}:${clippedText}`;
+
+      const cached = getCachedTts(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
+
+      const inFlight = ttsInFlightRequests.get(cacheKey);
+      if (inFlight) {
+        const sharedResult = await inFlight;
+        res.json(sharedResult);
+        return;
+      }
+
+      const basePersona =
+        voiceGender === 'male'
+          ? 'Warm, clear, calm, natural male study tutor voice'
+          : 'Warm, clear, calm, gentle female study tutor voice';
+
+      const langLabelMap: Record<string, string> = {
+        te: 'Telugu',
+        ta: 'Tamil',
+        hi: 'Hindi',
+        kn: 'Kannada',
+        ml: 'Malayalam',
+        es: 'Spanish',
+        fr: 'French',
+        de: 'German',
+        ja: 'Japanese',
+        ko: 'Korean',
+        zh: 'Mandarin Chinese',
+        pt: 'Portuguese',
+        it: 'Italian',
+        ar: 'Arabic',
+        ru: 'Russian',
+      };
+      const detectedLangName = langLabelMap[langCode];
+
+      const style = detectedLangName
+        ? `${basePersona}. Speak ${detectedLangName} naturally with authentic native ${detectedLangName} pronunciation and accent, and pronounce any mixed English or technical terms clearly.`
+        : `${basePersona}. Automatically detect the language or mixed languages in the text (English, Telugu, Tamil, Hindi, Kannada, Malayalam, Spanish, French, German, Japanese, Korean, Mandarin, or code-switched speech) and speak every part with authentic native pronunciation and accent.`;
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      const ttsAi = new GoogleGenAI({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const runTtsRequest = (ttsModel: string) =>
+        ttsAi.models.generateContent({
+          model: ttsModel,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: clippedText,
+                  speechMetadata: {
+                    style,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
+        });
+
+      const generateAudioPromise = (async (): Promise<CachedTtsEntry> => {
+        let response;
+        let lastErr: unknown = null;
+
+        const modelsToTry = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+        for (const ttsModel of modelsToTry) {
+          try {
+            response = await runTtsRequest(ttsModel);
+            break;
+          } catch (err: unknown) {
+            lastErr = err;
+            if (isTransientError(err)) {
+              await new Promise((r) => setTimeout(r, 500));
+              try {
+                response = await runTtsRequest(ttsModel);
+                break;
+              } catch (retryErr: unknown) {
+                lastErr = retryErr;
+                if (!isQuotaExhaustedError(retryErr) && !isTransientError(retryErr)) {
+                  throw retryErr;
+                }
+              }
+            } else if (!isQuotaExhaustedError(err)) {
+              throw err;
+            }
+          }
+        }
+
+        if (response) {
+          const audioPart = response.candidates?.[0]?.content?.parts?.find(
+            (part) => Boolean(part.inlineData?.data)
+          );
+          const base64Audio = audioPart?.inlineData?.data;
+          if (base64Audio) {
+            const rawMime = (audioPart?.inlineData?.mimeType || 'audio/wav').toLowerCase();
+            const rawBuf = Buffer.from(base64Audio, 'base64');
+            const hasRiffHeader =
+              rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF';
+            const isRawPcm =
+              !hasRiffHeader && (rawMime.includes('pcm') || rawMime.includes('l16'));
+
+            const entry: CachedTtsEntry = {
+              audioBase64: isRawPcm ? wrapPcm24kMonoToWavBase64([rawBuf]) : base64Audio,
+              mimeType: isRawPcm ? 'audio/wav' : audioPart?.inlineData?.mimeType || 'audio/wav',
+              voiceName,
+            };
+            setCachedTts(cacheKey, entry);
+            return entry;
+          }
+        }
+
+        // Fallback to gemini-3.8-live native audio when standard TTS models are quota-limited or unavailable
+        try {
+          const liveEntry = await synthesizeTtsViaLiveApi(
+            apiKey,
+            clippedText,
+            voiceName,
+            style
+          );
+          setCachedTts(cacheKey, liveEntry);
+          return liveEntry;
+        } catch (liveErr: unknown) {
+          throw lastErr || liveErr;
+        }
+      })();
+
+      ttsInFlightRequests.set(cacheKey, generateAudioPromise);
+      try {
+        const entry = await generateAudioPromise;
+        res.json(entry);
+      } finally {
+        ttsInFlightRequests.delete(cacheKey);
+      }
+    } catch (error) {
+      const { status, userMessage } = formatFriendlyGeminiError(error);
+      if (status === 429 || status === 503) {
+        console.info(`Gemini TTS quota/availability limit (${status}).`);
+      } else {
+        console.error('Gemini TTS error:', error);
+      }
+      res.status(status).json({ error: userMessage });
+    }
+  });
+
+  let imageQuotaCooldownUntil = 0;
+
+  function sanitizeServerSvg(raw: string): string {
+    const match = raw.match(/<svg[\s\S]*?<\/svg>/i);
+    if (!match) return '';
+    let svg = match[0]
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/(?:href|xlink:href)\s*=\s*(?:"(?:https?:|javascript:|vbscript:|data:|\/\/)[^"]*"|'(?:https?:|javascript:|vbscript:|data:|\/\/)[^']*')/gi, '')
+      .replace(/javascript\s*:/gi, '')
+      .replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-f]+;)/gi, '&amp;');
+
+    if (!/\bxmlns\s*=/i.test(svg)) {
+      svg = svg.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    if (!/\bviewBox\s*=/i.test(svg)) {
+      svg = svg.replace(/^<svg/i, '<svg viewBox="0 0 800 500"');
+    }
+    return svg.trim();
+  }
+
+  async function generateSvgVisualWithFlash(params: {
+    rawPrompt: string;
+    expandedPrompt: string;
+    activeTopic: string;
+    historyContext: string;
+    previousSvg: string | null;
+    previousImage: { data: string; mimeType: string } | null;
+  }): Promise<{ svgContent: string; caption: string }> {
+    const isSvgEdit = Boolean(params.previousSvg);
+    const isRasterEdit = Boolean(params.previousImage);
+
+    const svgSystemInstruction = [
+      'You are an expert educational vector illustrator and SVG diagram designer for Cadence.',
+      'Generate a rich, well-proportioned, self-contained inline SVG vector graphic inside JSON.',
+      'STRICT SVG RULES:',
+      '- Root element MUST be <svg viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg">.',
+      '- Start inside <svg> with a clean crisp white background <rect width="800" height="500" fill="#ffffff"/> (unless the user explicitly asks for a dark or colored background).',
+      '- Use explicit SVG presentation attributes (fill, stroke, stroke-width, opacity, font-family="system-ui, -apple-system, \'Segoe UI\', Roboto, \'Noto Sans\', sans-serif", font-size, font-weight, text-anchor) directly on SVG elements. Do NOT use <style>, <script>, <foreignObject>, or external image URLs.',
+      '- Use <defs> with clean <linearGradient>, <radialGradient>, and <marker> arrowheads where helpful.',
+      '- Keep all shapes and text neatly within x=30..770 and y=30..470 with generous spacing so labels NEVER overlap shapes or clip off edges.',
+      '- For study diagrams, biology/anatomy, chemistry, physics schematics, cycles, or architectures: draw detailed, recognizable shapes, color-coded regions, crisp pointer lines/arrows, a clear title near the top, and accurate, legible labels (in the exact language requested by the user, e.g. English, Telugu, Tamil, Hindi, etc.).',
+      '- For scenes or illustrations: craft rich layered vector artwork with background sky/backdrop, midground structures, detailed foreground subject, gradients, highlights, and depth.',
+      isSvgEdit
+        ? '- FOLLOW-UP EDIT: Preserve the existing composition, coordinates, and untouched elements from the provided previous SVG while accurately applying the user’s requested edit.'
+        : isRasterEdit
+          ? '- FOLLOW-UP EDIT FROM IMAGE: Inspect the attached reference image carefully and recreate its visual structure as a crisp SVG while applying the user’s requested edit.'
+          : '',
+      '- Also return a warm 1-sentence caption in the user’s language.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const textPayload = [
+      params.activeTopic ? `Study topic: ${params.activeTopic}` : '',
+      params.historyContext ? `Recent chat context:\n${params.historyContext}` : '',
+      params.previousSvg ? `Previous SVG to update:\n${params.previousSvg}` : '',
+      `Visual description: ${params.expandedPrompt}`,
+      `User request: ${params.rawPrompt}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const contents = params.previousImage
+      ? {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.previousImage.mimeType,
+                data: params.previousImage.data,
+              },
+            },
+            { text: textPayload },
+          ],
+        }
+      : textPayload;
+
+    let rawJson = '';
+    try {
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: svgSystemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                svg: { type: Type.STRING },
+                caption: { type: Type.STRING },
+              },
+              required: ['svg', 'caption'],
+            },
+          },
+        })
+      );
+      rawJson = (response.text || '').trim();
+    } catch (primaryErr: unknown) {
+      if (
+        (isTransientError(primaryErr) || isQuotaExhaustedError(primaryErr)) &&
+        process.env.GEMINI_API_KEY
+      ) {
+        const liveText = await chatViaLiveApiFallback(
+          process.env.GEMINI_API_KEY,
+          `${svgSystemInstruction}\nReturn ONLY raw JSON {"svg":"<svg ...>...</svg>","caption":"..."}.`,
+          [{ role: 'user', parts: [{ text: textPayload }] }]
+        );
+        rawJson = liveText.trim();
+      } else {
+        throw primaryErr;
+      }
+    }
+
+    let svgCandidate = '';
+    let caption = isSvgEdit || isRasterEdit
+      ? 'Here is your updated visual diagram!'
+      : 'Here is a visual diagram I created for you!';
+
+    try {
+      const cleanedJson = rawJson.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+      const parsed = JSON.parse(cleanedJson) as { svg?: string; caption?: string };
+      if (typeof parsed.svg === 'string') {
+        svgCandidate = parsed.svg;
+      }
+      if (typeof parsed.caption === 'string' && parsed.caption.trim()) {
+        caption = parsed.caption.trim();
+      }
+    } catch {
+      svgCandidate = rawJson;
+    }
+
+    const sanitized = sanitizeServerSvg(svgCandidate);
+    if (!sanitized) {
+      throw new Error('Could not build a valid vector visual for that request.');
+    }
+    return { svgContent: sanitized, caption };
+  }
+
+  app.post('/api/generate-image', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured. Please check the Settings > Secrets panel.',
+        });
+        return;
+      }
+
+      const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      const activeTopic =
+        typeof req.body?.activeTopic === 'string' ? req.body.activeTopic.trim().slice(0, 150) : '';
+      const previousSvg =
+        typeof req.body?.previousSvg === 'string' && req.body.previousSvg.includes('<svg')
+          ? sanitizeServerSvg(req.body.previousSvg)
+          : null;
+      const previousImage =
+        req.body?.previousImage &&
+        typeof req.body.previousImage.data === 'string' &&
+        req.body.previousImage.data.trim()
+          ? {
+              data: req.body.previousImage.data.trim(),
+              mimeType:
+                typeof req.body.previousImage.mimeType === 'string' &&
+                req.body.previousImage.mimeType.startsWith('image/')
+                  ? req.body.previousImage.mimeType
+                  : 'image/png',
+            }
+          : null;
+      const history = Array.isArray(req.body?.history)
+        ? (req.body.history as Array<{ role?: string; text?: string }>)
+            .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+            .slice(-6)
+        : [];
+
+      if (!rawPrompt) {
+        res.status(400).json({ error: 'Please describe the image or edit you want.' });
+        return;
+      }
+
+      const isEdit = Boolean(previousImage || previousSvg);
+      const historyContext = history
+        .map((m) => `${m.role === 'assistant' ? 'Cadence' : 'Student'}: ${String(m.text).slice(0, 200)}`)
+        .join('\n');
+
+      // Conversational follow-up edit directly on an existing SVG visual
+      if (previousSvg) {
+        const svgResult = await generateSvgVisualWithFlash({
+          rawPrompt,
+          expandedPrompt: rawPrompt,
+          activeTopic,
+          historyContext,
+          previousSvg,
+          previousImage: null,
+        });
+        res.json({
+          svgContent: svgResult.svgContent,
+          mimeType: 'image/svg+xml',
+          text: svgResult.caption,
+          expandedPrompt: rawPrompt,
+          isSvgFallback: true,
+        });
+        return;
+      }
+
+      // Step 1: Silently expand user's raw request with Gemini Flash into a crisp, unambiguous visual prompt
+      const expansionInstruction = isEdit
+        ? [
+            'You are a visual prompt engineer refining a follow-up image edit request for an educational study app.',
+            'Transform the user’s short edit instruction into a single clear, unambiguous editing prompt for an image editing model that will receive the previous image alongside your prompt.',
+            'Rules:',
+            '- Keep all existing accurate diagram parts, composition, crispness, and readable labels intact unless the user asks to change or remove them.',
+            '- Explicitly specify every requested visual change (colors, added/edited labels, arrows, background, contrast, layout adjustments).',
+            '- Provide a warm 1-sentence caption confirming the update in the user’s language.',
+          ].join('\n')
+        : [
+            'You are a visual prompt engineer for Cadence, an AI study companion.',
+            'Silently expand the user’s raw image request into a detailed, unambiguous, generation-ready prompt.',
+            'Rules:',
+            '- If the request is educational (a scientific diagram, biology cell/organ/cycle, physics schematic, math graph, engineering workflow, historical map, anatomy chart, or labeled infographic): specify a clean pure white background (#FFFFFF), crisp high-contrast vector-style illustration lines, clear visual hierarchy, clean spacing, distinct color-coded sections, and accurate, clearly legible sans-serif labels spelling key terms correctly.',
+            '- If the request is creative (illustration, scene, artwork, metaphor, portrait, study vibe): specify rich composition, focal subject details, harmonious color palette, lighting, depth, and cohesive art style.',
+            '- Provide a warm 1-sentence conversational caption introducing the visual in the user’s language.',
+          ].join('\n');
+
+      const expansionInput = [
+        activeTopic ? `Current study topic: ${activeTopic}` : '',
+        historyContext ? `Recent conversation:\n${historyContext}` : '',
+        `User request: ${rawPrompt}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      let expandedPrompt = isEdit
+        ? `Edit the provided image cleanly according to this instruction while preserving existing structure, clarity, and legible labels: ${rawPrompt}`
+        : `${rawPrompt}. High-resolution, crisp clean composition, legible accurate labels if a study diagram on a clean white background, or rich composition and balanced lighting if creative.`;
+      let caption = isEdit
+        ? 'Here is your updated visual!'
+        : 'Here is a visual I created for you!';
+
+      if (Date.now() >= imageQuotaCooldownUntil) {
+        try {
+          const expRes = await ai.models.generateContent({
+            model: FALLBACK_MODEL_NAME,
+            contents: expansionInput,
+            config: {
+              systemInstruction: expansionInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  expandedPrompt: { type: Type.STRING },
+                  visualType: { type: Type.STRING, enum: ['diagram', 'creative'] },
+                  caption: { type: Type.STRING },
+                },
+                required: ['expandedPrompt', 'visualType', 'caption'],
+              },
+            },
+          });
+          const parsedExp = JSON.parse((expRes.text || '{}').trim()) as {
+            expandedPrompt?: string;
+            caption?: string;
+          };
+          if (parsedExp.expandedPrompt?.trim()) {
+            expandedPrompt = parsedExp.expandedPrompt.trim();
+          }
+          if (parsedExp.caption?.trim()) {
+            caption = parsedExp.caption.trim();
+          }
+        } catch {
+          // Fall back cleanly to structured prompt template without extra quota burn
+        }
+      }
+
+      // Step 2: First attempt Gemini native image models (Nano Banana 2.1 -> Flash Image)
+      const imageContents = previousImage
+        ? {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: previousImage.mimeType,
+                  data: previousImage.data,
+                },
+              },
+              {
+                text: expandedPrompt,
+              },
+            ],
+          }
+        : {
+            parts: [
+              {
+                text: expandedPrompt,
+              },
+            ],
+          };
+
+      const imageModels: Array<{ model: string; includeImageSize: boolean }> = [
+        { model: 'gemini-nano-banana-2.1', includeImageSize: true },
+        { model: 'gemini-3.1-flash-lite-image', includeImageSize: false },
+      ];
+
+      let imageResponse;
+      let lastImageErr: unknown = null;
+
+      if (Date.now() >= imageQuotaCooldownUntil) {
+        for (const candidate of imageModels) {
+          try {
+            imageResponse = await ai.models.generateContent({
+              model: candidate.model,
+              contents: imageContents,
+              config: {
+                imageConfig: candidate.includeImageSize
+                  ? { aspectRatio: '4:3', imageSize: '1K' }
+                  : { aspectRatio: '4:3' },
+              },
+            });
+            break;
+          } catch (err: unknown) {
+            lastImageErr = err;
+            if (isTransientError(err)) {
+              await new Promise((r) => setTimeout(r, 450));
+              try {
+                imageResponse = await ai.models.generateContent({
+                  model: candidate.model,
+                  contents: imageContents,
+                  config: {
+                    imageConfig: candidate.includeImageSize
+                      ? { aspectRatio: '4:3', imageSize: '1K' }
+                      : { aspectRatio: '4:3' },
+                  },
+                });
+                break;
+              } catch (retryErr: unknown) {
+                lastImageErr = retryErr;
+              }
+            }
+          }
+        }
+      }
+
+      let imageBase64 = '';
+      let imageMimeType = 'image/png';
+
+      if (imageResponse) {
+        for (const part of imageResponse.candidates?.[0]?.content?.parts ?? []) {
+          if (part.inlineData?.data && !imageBase64) {
+            imageBase64 = part.inlineData.data;
+            imageMimeType = part.inlineData.mimeType || 'image/png';
+          }
+        }
+      }
+
+      if (imageBase64) {
+        imageQuotaCooldownUntil = 0;
+        res.json({
+          imageBase64,
+          mimeType: imageMimeType,
+          text: caption,
+          expandedPrompt,
+        });
+        return;
+      }
+
+      // Check for genuine API key configuration errors before falling back
+      if (lastImageErr) {
+        const { status, userMessage } = formatFriendlyGeminiError(lastImageErr);
+        const rawErrStr = lastImageErr instanceof Error ? lastImageErr.message : String(lastImageErr);
+        if (
+          rawErrStr.includes('API_KEY_INVALID') ||
+          (status === 403 && rawErrStr.includes('PERMISSION_DENIED') && !rawErrStr.includes('paid'))
+        ) {
+          res.status(status).json({ error: userMessage });
+          return;
+        }
+        if (status === 429 || isQuotaExhaustedError(lastImageErr)) {
+          imageQuotaCooldownUntil = Date.now() + 120_000;
+        }
+      }
+
+      // Step 3: Seamless Gemini Flash inline SVG vector graphic fallback (zero quota error banners)
+      console.info('Native image model unavailable/quota-limited; generating inline SVG visual via Gemini Flash.');
+      const svgResult = await generateSvgVisualWithFlash({
+        rawPrompt,
+        expandedPrompt,
+        activeTopic,
+        historyContext,
+        previousSvg: null,
+        previousImage,
+      });
+
+      res.json({
+        svgContent: svgResult.svgContent,
+        mimeType: 'image/svg+xml',
+        text: svgResult.caption || caption,
+        expandedPrompt,
+        isSvgFallback: true,
+      });
+    } catch (error: unknown) {
+      const { status, userMessage } = formatFriendlyGeminiError(error);
+      if (status === 429 || status === 503) {
+        console.info(`Visual generation rate/availability notice (${status}).`);
+      } else {
+        console.error('Image generation error:', error);
+      }
+      res.status(status).json({ error: userMessage });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(
+      express.static(distDir, {
+        maxAge: '1y',
+        immutable: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Cadence server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

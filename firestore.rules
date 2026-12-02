@@ -1,0 +1,196 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && request.auth.token.email_verified == true;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'totalCompletedPomodoros', 'totalFocusMinutes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'totalCompletedPomodoros', 'totalFocusMinutes', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.totalCompletedPomodoros is int
+        && data.totalCompletedPomodoros >= 0
+        && data.totalCompletedPomodoros <= 100000
+        && data.totalFocusMinutes is int
+        && data.totalFocusMinutes >= 0
+        && data.totalFocusMinutes <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudySession(data, userId, sessionId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'topic', 'completedPomodoros', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'topic', 'completedPomodoros', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == sessionId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.topic is string
+        && data.topic.size() <= 200
+        && data.completedPomodoros is int
+        && data.completedPomodoros >= 0
+        && data.completedPomodoros <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuizQuestion(q) {
+      return q is map
+        && q.keys().hasAll(['question', 'options', 'correctIndex', 'explanation'])
+        && q.keys().hasOnly(['question', 'options', 'correctIndex', 'explanation'])
+        && q.question is string && q.question.size() >= 1 && q.question.size() <= 1000
+        && q.options is list && q.options.size() >= 2 && q.options.size() <= 5
+        && q.options[0] is string && q.options[0].size() <= 500
+        && q.options[1] is string && q.options[1].size() <= 500
+        && q.correctIndex is int && q.correctIndex >= 0 && q.correctIndex < q.options.size()
+        && q.explanation is string && q.explanation.size() <= 1500;
+    }
+
+    function isValidQuizMap(quiz) {
+      return quiz is map
+        && quiz.keys().hasAll(['intro', 'questions'])
+        && quiz.keys().hasOnly(['intro', 'questions'])
+        && quiz.intro is string && quiz.intro.size() <= 1000
+        && quiz.questions is list
+        && quiz.questions.size() >= 1
+        && quiz.questions.size() <= 2
+        && isValidQuizQuestion(quiz.questions[0])
+        && (quiz.questions.size() == 1 || isValidQuizQuestion(quiz.questions[1]));
+    }
+
+    function isValidAttachmentLabels(labels) {
+      return labels is list
+        && labels.size() <= 8
+        && (labels.size() == 0 || (labels[0] is string && labels[0].size() <= 160));
+    }
+
+    function isValidChatMessage(data, userId, sessionId, messageId) {
+      return data.keys().hasAll(['id', 'userId', 'sessionId', 'role', 'text', 'isCheckIn', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'sessionId', 'role', 'text', 'isCheckIn', 'attachmentLabels', 'quiz', 'createdAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == messageId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.sessionId is string
+        && isValidId(data.sessionId)
+        && data.sessionId == sessionId
+        && data.role in ['user', 'assistant']
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 60000
+        && data.isCheckIn is bool
+        && (!('attachmentLabels' in data) || isValidAttachmentLabels(data.attachmentLabels))
+        && (!('quiz' in data) || isValidQuizMap(data.quiz))
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalCompletedPomodoros', 'totalFocusMinutes', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /sessions/{sessionId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(sessionId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isValidStudySession(incoming(), userId, sessionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isValidStudySession(incoming(), userId, sessionId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['topic', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['completedPomodoros', 'updatedAt'])
+          );
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && (resource == null || existing().userId == request.auth.uid);
+
+        match /messages/{messageId} {
+          allow get: if isSignedIn() && isValidId(userId) && isValidId(sessionId) && isValidId(messageId) && request.auth.uid == userId;
+          allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid && resource.data.sessionId == sessionId;
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(sessionId)
+            && isValidId(messageId)
+            && isValidChatMessage(incoming(), userId, sessionId, messageId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/sessions/$(sessionId));
+          allow update: if false;
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(sessionId)
+            && isValidId(messageId)
+            && (resource == null || existing().userId == request.auth.uid);
+        }
+      }
+    }
+  }
+}

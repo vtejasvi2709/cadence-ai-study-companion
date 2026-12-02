@@ -1,0 +1,10 @@
+{
+  "name": "Cadence",
+  "description": "Multimodal AI Study Buddy and Pomodoro Tutor powered by Gemini with voice interaction, PDF/image/audio analysis, and automatic break check-in quizzes.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
