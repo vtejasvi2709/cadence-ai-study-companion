@@ -202,6 +202,98 @@ async function createStudySessionViaRest(
   return commitRes.ok || commitRes.status === 409;
 }
 
+async function saveChatMessageViaRest(
+  uid: string,
+  cleanSessionId: string,
+  cleanMsgId: string,
+  message: ChatMessage
+): Promise<boolean> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== uid) return false;
+
+  let idToken: string;
+  try {
+    idToken = await currentUser.getIdToken();
+  } catch {
+    return false;
+  }
+
+  const fields: Record<string, unknown> = {
+    id: { stringValue: cleanMsgId },
+    userId: { stringValue: uid },
+    sessionId: { stringValue: cleanSessionId },
+    role: { stringValue: message.role },
+    text: { stringValue: clampString(message.text || ' ', 60000) },
+    isCheckIn: { booleanValue: Boolean(message.isCheckIn) },
+  };
+
+  if (message.attachmentLabels && message.attachmentLabels.length > 0) {
+    fields.attachmentLabels = {
+      arrayValue: {
+        values: message.attachmentLabels
+          .slice(0, 8)
+          .map((label) => ({ stringValue: clampString(label, 160) })),
+      },
+    };
+  }
+
+  if (message.quiz && message.quiz.questions && message.quiz.questions.length > 0) {
+    const cleanQuiz = sanitizeQuizForFirestore(message.quiz);
+    fields.quiz = {
+      mapValue: {
+        fields: {
+          intro: { stringValue: cleanQuiz.intro },
+          questions: {
+            arrayValue: {
+              values: cleanQuiz.questions.map((q) => ({
+                mapValue: {
+                  fields: {
+                    question: { stringValue: q.question },
+                    options: {
+                      arrayValue: {
+                        values: q.options.map((opt) => ({ stringValue: opt })),
+                      },
+                    },
+                    correctIndex: { integerValue: String(q.correctIndex) },
+                    explanation: { stringValue: q.explanation },
+                  },
+                },
+              })),
+            },
+          },
+        },
+      },
+    };
+  }
+
+  const commitRes = await fetch(`${FIRESTORE_REST_BASE}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_ROOT}/users/${uid}/sessions/${cleanSessionId}/messages/${cleanMsgId}`,
+            fields,
+          },
+          currentDocument: { exists: false },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (commitRes.status === 403) {
+    throw new Error('Missing or insufficient permissions.');
+  }
+  return commitRes.ok || commitRes.status === 409;
+}
+
 function safeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'id_default';
 }
@@ -298,8 +390,9 @@ export async function updateUserPomodoroStats(
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      console.warn('Firestore is offline; Pomodoro stats update deferred.');
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (isOfflineOrUnavailableError(err) || code === 'not-found') {
+      console.warn('Skipped Pomodoro stats update:', code || 'offline');
       return;
     }
     handleFirestoreError(err, OperationType.UPDATE, userPath);
@@ -318,8 +411,9 @@ export async function updateUserDisplayName(
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      console.warn('Firestore is offline; display name sync deferred.');
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (isOfflineOrUnavailableError(err) || code === 'not-found') {
+      console.warn('Skipped display name sync:', code || 'offline');
       return;
     }
     handleFirestoreError(err, OperationType.UPDATE, userPath);
@@ -410,7 +504,7 @@ export async function createStudySession(
   sessionId: string,
   title: string,
   topic: string
-): Promise<void> {
+): Promise<boolean> {
   const cleanId = safeId(sessionId);
   const path = `users/${uid}/sessions/${cleanId}`;
   const sessionRef = doc(db, 'users', uid, 'sessions', cleanId);
@@ -419,7 +513,7 @@ export async function createStudySession(
   try {
     const snap = await getDoc(sessionRef);
     if (snap.exists()) {
-      return;
+      return true;
     }
     await setDoc(sessionRef, {
       id: cleanId,
@@ -430,18 +524,19 @@ export async function createStudySession(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    return true;
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
       try {
         const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
-        if (synced) return;
+        if (synced) return true;
       } catch (restErr) {
         if (!isOfflineOrUnavailableError(restErr)) {
           handleFirestoreError(restErr, OperationType.CREATE, path);
         }
       }
       console.warn('Firestore client is temporarily offline; session creation will retry when online.');
-      return;
+      return false;
     }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -515,6 +610,14 @@ export async function saveChatMessage(
     );
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
+      try {
+        const synced = await saveChatMessageViaRest(uid, cleanSessionId, cleanMsgId, message);
+        if (synced) return;
+      } catch (restErr) {
+        if (!isOfflineOrUnavailableError(restErr)) {
+          handleFirestoreError(restErr, OperationType.CREATE, path);
+        }
+      }
       console.warn('Firestore is offline; message persistence deferred.');
       return;
     }

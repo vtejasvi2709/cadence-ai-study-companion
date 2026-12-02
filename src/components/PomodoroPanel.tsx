@@ -142,7 +142,7 @@ const PomodoroRingClock = memo(function PomodoroRingClock({
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={strokeDashoffset}
-            className="transition-[stroke-dashoffset] duration-200 linear"
+            className="transition-[stroke-dashoffset] duration-200 ease-linear"
           />
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -206,6 +206,18 @@ export const PomodoroPanel = memo(function PomodoroPanel({
   const [shortInput, setShortInput] = useState(String(settings.shortBreakMinutes));
   const [longInput, setLongInput] = useState(String(settings.longBreakMinutes));
   const [justSavedPrefs, setJustSavedPrefs] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mql = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
 
   const hasUnsavedTutorPrefs =
     personality !== savedPersonality || voiceGender !== savedVoiceGender;
@@ -889,24 +901,28 @@ export const PomodoroPanel = memo(function PomodoroPanel({
     </div>
   );
 
-  return (
-    <>
-      <aside className="hidden lg:block w-80 shrink-0 h-full">
+  if (isDesktop) {
+    return (
+      <aside className="w-80 shrink-0 h-full">
         {panelBody}
       </aside>
+    );
+  }
 
-      {isOpenMobile && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
-          <div
-            className="fixed inset-0 bg-slate-900/40"
-            onClick={onCloseMobile}
-            aria-hidden="true"
-          />
-          <aside className="relative w-80 max-w-[85vw] h-full z-10 shadow-xl">
-            {panelBody}
-          </aside>
-        </div>
-      )}
-    </>
+  if (!isOpenMobile) {
+    return null;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex">
+      <div
+        className="fixed inset-0 bg-slate-900/40"
+        onClick={onCloseMobile}
+        aria-hidden="true"
+      />
+      <aside className="relative w-80 max-w-[85vw] h-full z-10 shadow-xl">
+        {panelBody}
+      </aside>
+    </div>
   );
 });

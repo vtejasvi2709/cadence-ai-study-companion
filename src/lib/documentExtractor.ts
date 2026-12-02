@@ -17,7 +17,8 @@ export function classifyStudyFile(file: File): {
   kind: StudyAttachmentKind;
   mimeType: string;
 } | null {
-  const mime = (file.type || '').toLowerCase();
+  const rawMime = (file.type || '').toLowerCase();
+  const mime = rawMime.split(';')[0].trim();
   const lowerName = file.name.toLowerCase();
 
   if (mime.startsWith('image/')) {
@@ -27,7 +28,34 @@ export function classifyStudyFile(file: File): {
     return { kind: 'pdf', mimeType: 'application/pdf' };
   }
   if (mime.startsWith('audio/')) {
-    return { kind: 'audio', mimeType: mime };
+    const normalizedAudioMime =
+      mime === 'audio/x-m4a' || mime === 'audio/m4a'
+        ? 'audio/mp4'
+        : mime === 'audio/x-wav' || mime === 'audio/wave'
+          ? 'audio/wav'
+          : mime;
+    return { kind: 'audio', mimeType: normalizedAudioMime };
+  }
+  if (
+    lowerName.endsWith('.mp3') ||
+    lowerName.endsWith('.wav') ||
+    lowerName.endsWith('.m4a') ||
+    lowerName.endsWith('.aac') ||
+    lowerName.endsWith('.ogg') ||
+    lowerName.endsWith('.flac')
+  ) {
+    const inferredMime = lowerName.endsWith('.mp3')
+      ? 'audio/mpeg'
+      : lowerName.endsWith('.wav')
+        ? 'audio/wav'
+        : lowerName.endsWith('.m4a')
+          ? 'audio/mp4'
+          : lowerName.endsWith('.aac')
+            ? 'audio/aac'
+            : lowerName.endsWith('.ogg')
+              ? 'audio/ogg'
+              : 'audio/flac';
+    return { kind: 'audio', mimeType: inferredMime };
   }
   if (
     mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||

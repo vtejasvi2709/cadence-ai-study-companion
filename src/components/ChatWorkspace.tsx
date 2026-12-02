@@ -9,6 +9,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -696,13 +697,23 @@ const UserMessageCard = memo(function UserMessageCard({
             </div>
           )}
 
-        <div
-          className={`bg-slate-900 dark:bg-indigo-600 text-white px-4 py-3 rounded-xl rounded-br-xs text-sm leading-relaxed whitespace-pre-wrap break-words ${
-            msg.sendFailed ? 'ring-1 ring-rose-400/80' : ''
-          }`}
-        >
-          {renderHighlightedUserText(msg.text, activeQuery)}
-        </div>
+        {(() => {
+          const hasText = msg.text.trim().length > 0;
+          const hasAnyAttachment = Boolean(
+            (msg.attachments && msg.attachments.length > 0) ||
+              (msg.attachmentLabels && msg.attachmentLabels.length > 0)
+          );
+          if (!hasText && hasAnyAttachment) return null;
+          return (
+            <div
+              className={`bg-slate-900 dark:bg-indigo-600 text-white px-4 py-3 rounded-xl rounded-br-xs text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                msg.sendFailed ? 'ring-1 ring-rose-400/80' : ''
+              }`}
+            >
+              {renderHighlightedUserText(msg.text, activeQuery)}
+            </div>
+          );
+        })()}
 
         <div className="flex items-center justify-end gap-2 flex-wrap text-[11px] text-slate-400 dark:text-slate-400">
           {msg.sendFailed ? (
@@ -942,7 +953,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
                   {renderSafeSvgToReact(msg.generatedImage.svgContent, {
                     ariaLabel: msg.generatedImage.prompt || 'Generated study diagram',
                     className: 'w-full h-auto max-h-[440px] block',
-                  })}
+                  }) || (
+                    <div className="py-8 px-4 text-center text-xs text-slate-500">
+                      Diagram preview unavailable. Ask Cadence to regenerate or adjust this diagram.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <img
@@ -1033,17 +1048,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [scrollTrigger, setScrollTrigger] = useState(0);
 
   const activeQuery = isSearchOpen ? searchQuery.trim() : '';
+  const deferredQuery = useDeferredValue(activeQuery);
 
   const markdownRehypePlugins = useMemo(() => {
-    if (!activeQuery) return BASE_REHYPE_PLUGINS;
-    const lower = activeQuery.toLowerCase();
+    if (!deferredQuery) return BASE_REHYPE_PLUGINS;
+    const lower = deferredQuery.toLowerCase();
     return [
       rehypeKatex,
       () => (tree: unknown) => {
-        highlightHastTree(tree as HastNode, activeQuery, lower);
+        highlightHastTree(tree as HastNode, deferredQuery, lower);
       },
     ] as NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
-  }, [activeQuery]);
+  }, [deferredQuery]);
 
   const updateScrollButtonVisibility = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -1070,13 +1086,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useEffect(() => {
     const el = scrollContainerRef.current;
-    if (!el) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-      return;
-    }
+    if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom <= 250) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     }
   }, [messages.length, isSending]);
 
@@ -1106,7 +1119,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [isSearchOpen]);
 
   useEffect(() => {
-    if (!activeQuery && !hadSearchMarksRef.current) {
+    if (!deferredQuery && !hadSearchMarksRef.current) {
       return;
     }
     const container = scrollContainerRef.current;
@@ -1117,7 +1130,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     );
     existingMarks.forEach((el) => el.removeAttribute('data-active'));
 
-    if (!activeQuery) {
+    if (!deferredQuery) {
       hadSearchMarksRef.current = existingMarks.length > 0;
       setTotalMatches(0);
       return;
@@ -1141,18 +1154,25 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const prev = lastScrolledMatchRef.current;
     if (
-      prev.query !== activeQuery ||
+      prev.query !== deferredQuery ||
       prev.index !== clamped ||
       prev.trigger !== scrollTrigger
     ) {
-      activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const containerRect = container.getBoundingClientRect();
+      const elRect = activeEl.getBoundingClientRect();
+      const targetTop =
+        container.scrollTop +
+        (elRect.top - containerRect.top) -
+        container.clientHeight / 2 +
+        elRect.height / 2;
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
       lastScrolledMatchRef.current = {
-        query: activeQuery,
+        query: deferredQuery,
         index: clamped,
         trigger: scrollTrigger,
       };
     }
-  }, [activeQuery, activeMatchIndex, scrollTrigger, messages]);
+  }, [deferredQuery, activeMatchIndex, scrollTrigger, messages]);
 
   const handleNextMatch = useCallback(() => {
     if (totalMatches === 0) return;
@@ -1167,7 +1187,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [totalMatches]);
 
   const handleScrollToBottom = useCallback(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
   }, []);
 
   return (
@@ -1348,7 +1371,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 <UserMessageCard
                   key={msg.id}
                   msg={msg}
-                  activeQuery={activeQuery}
+                  activeQuery={deferredQuery}
                   isSending={isSending}
                   onResendMessage={onResendMessage}
                   onRetryMessage={onRetryMessage}

@@ -420,6 +420,11 @@ export function useSpeechSynthesis() {
       const controller = new AbortController();
       abortRef.current = controller;
       setLoadingMessageId(messageId);
+      let didTimeout = false;
+      const timeoutId = window.setTimeout(() => {
+        didTimeout = true;
+        controller.abort();
+      }, 45000);
 
       try {
         const res = await fetch('/api/tts', {
@@ -434,6 +439,7 @@ export function useSpeechSynthesis() {
         });
 
         const rawBody = await res.text();
+        window.clearTimeout(timeoutId);
         let data: {
           audioBase64?: string;
           mimeType?: string;
@@ -450,8 +456,16 @@ export function useSpeechSynthesis() {
           }
         }
 
-        if (controller.signal.aborted) {
-          setLoadingMessageId(null);
+        if (controller.signal.aborted || abortRef.current !== controller) {
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+            setLoadingMessageId(null);
+            if (didTimeout) {
+              setActiveMessageId(null);
+              setIsPlaying(false);
+              setSpeechError('Voice generation timed out. Please try again.');
+            }
+          }
           return;
         }
 
@@ -476,18 +490,27 @@ export function useSpeechSynthesis() {
           }
         }
         cacheRef.current.set(cacheKey, audioObjectUrl);
-        setLoadingMessageId(null);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setLoadingMessageId(null);
+        }
         await playAudioUrl(messageId, audioObjectUrl);
       } catch (err) {
-        if (controller.signal.aborted) {
-          setLoadingMessageId(null);
+        window.clearTimeout(timeoutId);
+        if ((controller.signal.aborted && !didTimeout) || abortRef.current !== controller) {
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+            setLoadingMessageId(null);
+          }
           return;
         }
+        abortRef.current = null;
         setLoadingMessageId(null);
         setActiveMessageId(null);
         setIsPlaying(false);
-        const msg =
-          err instanceof Error && err.message
+        const msg = didTimeout
+          ? 'Voice generation timed out. Please try again.'
+          : err instanceof Error && err.message
             ? err.message
             : 'Unable to generate Gemini voice audio right now.';
         setSpeechError(msg);
@@ -577,6 +600,10 @@ export function useSpeechSynthesis() {
 
   const clearCache = useCallback(() => {
     stop();
+    if (audioRef.current) {
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
     for (const url of cacheRef.current.values()) {
       if (url.startsWith('blob:')) {
         URL.revokeObjectURL(url);
@@ -593,6 +620,9 @@ export function useSpeechSynthesis() {
     const cache = cacheRef.current;
     return () => {
       stop();
+      if (audioRef.current) {
+        audioRef.current.removeAttribute('src');
+      }
       for (const url of cache.values()) {
         if (url.startsWith('blob:')) {
           URL.revokeObjectURL(url);

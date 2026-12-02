@@ -61,7 +61,8 @@ function readFileAsBase64(file: File): Promise<string> {
     const reader = new FileReader();
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : '';
-      const base64 = result.includes(',') ? result.split(',')[1] : result;
+      const commaIdx = result.indexOf(',');
+      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
       resolve(base64);
     };
     reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
@@ -94,6 +95,7 @@ export const MultimodalComposer = memo(function MultimodalComposer({
   const [fileError, setFileError] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const stoppingVoiceRef = useRef(false);
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     onUserActivity?.();
@@ -189,18 +191,21 @@ export const MultimodalComposer = memo(function MultimodalComposer({
   };
 
   const handleStopAndSendVoice = async () => {
-    const audioAtt = await onStopAndAttachRecording();
-    if (!audioAtt) return;
-    const currentAttachments = [...attachments, audioAtt];
-    const currentText = text.trim();
+    if (stoppingVoiceRef.current || isSending) return;
+    stoppingVoiceRef.current = true;
+    try {
+      const audioAtt = await onStopAndAttachRecording();
+      if (!audioAtt) return;
+      const currentAttachments = [...attachments, audioAtt];
+      const currentText = text.trim();
 
-    const finalPrompt =
-      currentText ||
-      'Listen directly to my spoken audio question (it may be in English, Telugu, Tamil, Hindi, or mixed languages) and respond naturally.';
-
-    setText('');
-    setAttachments([]);
-    await onSend(finalPrompt, currentAttachments);
+      setText('');
+      setAttachments([]);
+      setFileError(null);
+      await onSend(currentText, currentAttachments);
+    } finally {
+      stoppingVoiceRef.current = false;
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -379,7 +384,7 @@ export const MultimodalComposer = memo(function MultimodalComposer({
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,application/pdf,.doc,.docx,.ppt,.pptx,.txt,.md,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+              accept="image/*,audio/*,application/pdf,.doc,.docx,.ppt,.pptx,.txt,.md,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation"
               onChange={handleFilesSelected}
               className="hidden"
             />

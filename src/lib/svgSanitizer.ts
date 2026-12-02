@@ -192,14 +192,20 @@ function parseSvgDocument(rawSvg: string): { root: Element; viewBox: string } | 
   try {
     const parser = new DOMParser();
     const doc = parser.parseFromString(markup, 'image/svg+xml');
-    if (doc.querySelector('parsererror')) {
+    let root: Element | null = null;
+    if (!doc.querySelector('parsererror') && doc.documentElement?.tagName.toLowerCase() === 'svg') {
+      root = doc.documentElement;
+    } else {
+      const htmlDoc = parser.parseFromString(markup, 'text/html');
+      const fallbackSvg = htmlDoc.querySelector('svg');
+      if (fallbackSvg) {
+        root = fallbackSvg;
+      }
+    }
+    if (!root) {
       return null;
     }
-    const root = doc.documentElement;
-    if (!root || root.tagName.toLowerCase() !== 'svg') {
-      return null;
-    }
-    const rawViewBox = root.getAttribute('viewBox') || '';
+    const rawViewBox = root.getAttribute('viewBox') || root.getAttribute('viewbox') || '';
     const viewBoxValid = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+\d+(?:\.\d+)?[\s,]+\d+(?:\.\d+)?\s*$/.test(
       rawViewBox
     );

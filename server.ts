@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { GoogleGenAI, Modality, ThinkingLevel, Type, type LiveServerMessage } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -228,7 +230,7 @@ function buildSystemInstruction(
       conceptsLine,
       `Focus Mode is active (completed blocks: ${completedPomodoros}).`,
       '- If the student greets you or is just getting started, chat naturally and ask what they feel like tackling first.',
-      '- When they upload notes, PDFs, or audio, respond directly to specific details they shared.',
+      '- When they upload notes, PDFs, or audio recordings (including voice-question audio files in any language or mixed languages), listen/read directly and respond to the exact question or details they shared. Never claim you cannot listen to attached audio.',
       '- Use clean Markdown and LaTeX math ($...$ or $$...$$) only where it genuinely clarifies an idea.',
     ]
       .filter(Boolean)
@@ -259,6 +261,70 @@ function isQuotaExhaustedError(err: unknown): boolean {
   return status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
 }
 
+function createTimeoutError(label: string, timeoutMs: number): Error & { status: number } {
+  const err = new Error(`${label} timed out after ${timeoutMs}ms`) as Error & { status: number };
+  err.status = 504;
+  return err;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(createTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function withAbortableTimeout<T>(
+  fn: (abortSignal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  const controller = new AbortController();
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(createTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+
+    fn(controller.signal).then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        if (controller.signal.aborted) {
+          reject(createTimeoutError(label, timeoutMs));
+        } else {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+function isTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  return (
+    status === 504 ||
+    (err instanceof Error && err.name === 'AbortError') ||
+    msg.includes('timed out') ||
+    msg.includes('ETIMEDOUT')
+  );
+}
+
 function isTransientError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const status = (err as { status?: number })?.status;
@@ -274,29 +340,83 @@ function isTransientError(err: unknown): boolean {
     msg.includes('UNAVAILABLE') ||
     msg.includes('ECONNRESET') ||
     msg.includes('ETIMEDOUT') ||
+    msg.includes('timed out') ||
     msg.includes('fetch failed')
   );
 }
 
+const modelQuotaCooldownUntil = new Map<string, number>();
+const MODEL_QUOTA_COOLDOWN_MS = 300_000;
+const DAILY_QUOTA_COOLDOWN_MS = 600_000;
+
 async function generateWithModelFallback<T>(
   fn: (model: string) => Promise<T>
 ): Promise<T> {
-  const attempts: Array<{ model: string; delayMs: number }> = [
-    { model: MODEL_NAME, delayMs: 0 },
-    { model: FALLBACK_MODEL_NAME, delayMs: 350 },
-    { model: MODEL_NAME, delayMs: 700 },
-  ];
+  const now = Date.now();
+  const primaryAvailable = now >= (modelQuotaCooldownUntil.get(MODEL_NAME) ?? 0);
+  const fallbackAvailable = now >= (modelQuotaCooldownUntil.get(FALLBACK_MODEL_NAME) ?? 0);
+
+  const attemptModels: Array<{ model: string; delayMs: number }> = [];
+  if (primaryAvailable) {
+    attemptModels.push({ model: MODEL_NAME, delayMs: 0 });
+  }
+  if (fallbackAvailable) {
+    attemptModels.push({
+      model: FALLBACK_MODEL_NAME,
+      delayMs: primaryAvailable ? 250 : 0,
+    });
+    attemptModels.push({
+      model: FALLBACK_MODEL_NAME,
+      delayMs: 700,
+    });
+  } else if (!primaryAvailable) {
+    // Both cooled down: allow one fresh probe on primary then fallback
+    attemptModels.push({ model: MODEL_NAME, delayMs: 0 });
+    attemptModels.push({ model: FALLBACK_MODEL_NAME, delayMs: 350 });
+  }
 
   let lastErr: unknown;
-  for (const attempt of attempts) {
-    if (attempt.delayMs > 0) {
+  for (let i = 0; i < attemptModels.length; i += 1) {
+    const attempt = attemptModels[i];
+    if (i > 0 && attempt.delayMs > 0) {
       await new Promise((r) => setTimeout(r, attempt.delayMs));
     }
     try {
-      return await fn(attempt.model);
+      const result = await fn(attempt.model);
+      modelQuotaCooldownUntil.delete(attempt.model);
+      return result;
     } catch (err: unknown) {
       lastErr = err;
-      if (!isQuotaExhaustedError(err) && !isTransientError(err)) {
+      const errStatus = (err as { status?: unknown })?.status;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isQuota = isQuotaExhaustedError(err);
+      const isTimedOut = isTimeoutError(err);
+      const hasNextAttempt = i + 1 < attemptModels.length;
+
+      if (isQuota) {
+        const cooldownMs = errMsg.includes('free_tier_requests')
+          ? DAILY_QUOTA_COOLDOWN_MS
+          : MODEL_QUOTA_COOLDOWN_MS;
+        modelQuotaCooldownUntil.set(attempt.model, Date.now() + cooldownMs);
+      }
+
+      if (hasNextAttempt && (isQuota || isTransientError(err))) {
+        console.info(
+          `[Gemini failover] model=${attempt.model} status=${String(errStatus ?? 'unknown')} -> trying next fallback`
+        );
+      }
+
+      if (isQuota || isTimedOut) {
+        // Skip remaining queued attempts for the exact same quota-limited or stalled model
+        while (
+          i + 1 < attemptModels.length &&
+          attemptModels[i + 1].model === attempt.model
+        ) {
+          i += 1;
+        }
+        continue;
+      }
+      if (!isTransientError(err)) {
         throw err;
       }
     }
@@ -332,6 +452,9 @@ function formatFriendlyGeminiError(error: unknown): { status: number; userMessag
   } else if (status === 404 || errMessage.includes('NOT_FOUND')) {
     status = 404;
     userMessage = `The requested model (${MODEL_NAME}) was not found or is unavailable.`;
+  } else if (status === 504 || errMessage.includes('timed out')) {
+    status = 504;
+    userMessage = 'Gemini took too long to respond. Please try again.';
   } else if (status === 503 || errMessage.includes('UNAVAILABLE')) {
     status = 503;
     userMessage =
@@ -370,7 +493,7 @@ function setCachedTts(key: string, entry: CachedTtsEntry): void {
   ttsAudioCache.set(key, entry);
 }
 
-function wrapPcm24kMonoToWavBase64(pcmChunks: Buffer[]): string {
+function wrapPcmMonoToWavBase64(pcmChunks: Buffer[], sampleRate = 24000): string {
   const pcmData = Buffer.concat(pcmChunks);
   const dataSize = pcmData.length;
   const header = Buffer.alloc(44);
@@ -381,8 +504,8 @@ function wrapPcm24kMonoToWavBase64(pcmChunks: Buffer[]): string {
   header.writeUInt32LE(16, 16); // PCM subchunk size
   header.writeUInt16LE(1, 20); // Linear PCM
   header.writeUInt16LE(1, 22); // Mono
-  header.writeUInt32LE(24000, 24); // 24kHz sample rate
-  header.writeUInt32LE(24000 * 2, 28); // Byte rate
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // Byte rate
   header.writeUInt16LE(2, 32); // Block align
   header.writeUInt16LE(16, 34); // Bits per sample
   header.write('data', 36);
@@ -438,7 +561,7 @@ async function synthesizeTtsViaLiveApi(
         return;
       }
       resolve({
-        audioBase64: wrapPcm24kMonoToWavBase64(pcmChunks),
+        audioBase64: wrapPcmMonoToWavBase64(pcmChunks, 24000),
         mimeType: 'audio/wav',
         voiceName,
       });
@@ -448,7 +571,13 @@ async function synthesizeTtsViaLiveApi(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err instanceof Error ? err : new Error(String(err)));
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof (err as { message?: unknown })?.message === 'string'
+            ? String((err as { message: string }).message)
+            : String(err);
+      reject(err instanceof Error ? err : new Error(errMsg));
     };
 
     const timeoutId = setTimeout(() => {
@@ -537,17 +666,69 @@ async function chatViaLiveApiFallback(
     },
   });
 
-  const conversationLines = contents
-    .slice(-10)
-    .map((turn) => {
-      const speaker = turn.role === 'model' ? 'Cadence' : 'Student';
-      const textParts = turn.parts
-        .map((p) => ('text' in p ? p.text : '[Attached study file/media]'))
-        .join(' ')
-        .trim();
-      return `${speaker}: ${textParts}`;
-    })
-    .join('\n');
+  const recentTurns = contents.slice(-10);
+  const conversationLinePromises = recentTurns.map(async (turn, idx) => {
+    const speaker = turn.role === 'model' ? 'Cadence' : 'Student';
+    const isLatestTurn = idx === recentTurns.length - 1;
+    const partStrings: string[] = [];
+
+    for (const p of turn.parts) {
+      if ('text' in p) {
+        partStrings.push(p.text);
+      } else if (p.inlineData?.mimeType?.startsWith('audio/')) {
+        try {
+          const txResp = await withAbortableTimeout(
+            (abortSignal) =>
+              liveAi.models.generateContent({
+                model: 'gemini-3.5-transcribe',
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        data: p.inlineData.data,
+                        mimeType: p.inlineData.mimeType,
+                      },
+                    },
+                    {
+                      text: 'Transcribe this spoken audio accurately verbatim in the exact language(s) spoken (including English, Telugu, Tamil, Hindi, Kannada, Malayalam, or mixed speech). Output only the transcript, or [inaudible] if silent.',
+                    },
+                  ],
+                },
+                config: {
+                  abortSignal,
+                },
+              }),
+            15000,
+            'Audio transcription'
+          );
+          const txText = (txResp.text ?? '').trim();
+          if (txText && !/^\[?inaudible\]?$/i.test(txText)) {
+            partStrings.push(`[Student spoken audio]: "${txText}"`);
+          } else if (isLatestTurn) {
+            partStrings.push(
+              '[Student sent an audio recording that had no clearly audible speech or was silent. Kindly let them know you heard only background/tone or silence and invite them to speak closer to the mic or repeat their question.]'
+            );
+          } else {
+            partStrings.push('[Earlier spoken audio message]');
+          }
+        } catch (txErr) {
+          if (isLatestTurn) {
+            throw txErr;
+          }
+          partStrings.push('[Earlier spoken audio message]');
+        }
+      } else {
+        if (isLatestTurn) {
+          throw new Error('Attached visual/PDF file requires multimodal model availability.');
+        }
+        partStrings.push('[Earlier attached study file]');
+      }
+    }
+
+    return `${speaker}: ${partStrings.join(' ').trim()}`;
+  });
+
+  const conversationLines = (await Promise.all(conversationLinePromises)).join('\n');
 
   return new Promise<string>((resolve, reject) => {
     let settled = false;
@@ -588,7 +769,13 @@ async function chatViaLiveApiFallback(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err instanceof Error ? err : new Error(String(err)));
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof (err as { message?: unknown })?.message === 'string'
+            ? String((err as { message: string }).message)
+            : String(err);
+      reject(err instanceof Error ? err : new Error(errMsg));
     };
 
     const timeoutId = setTimeout(() => {
@@ -719,51 +906,89 @@ async function startServer() {
         body.clientClock
       );
 
-      const rawContents = messages
-        .map((msg) => {
-          const parts: Array<
-            { text: string } | { inlineData: { mimeType: string; data: string } }
-          > = [];
-          if (Array.isArray(msg.attachments)) {
-            for (const att of msg.attachments) {
-              if (att?.extractedText && att.extractedText.trim()) {
-                const lowerName = (att.name || '').toLowerCase();
-                const docLabel =
-                  att.kind === 'pptx' ||
-                  lowerName.endsWith('.pptx') ||
-                  lowerName.endsWith('.ppt')
-                    ? 'Presentation'
-                    : att.kind === 'docx' ||
-                        lowerName.endsWith('.docx') ||
-                        lowerName.endsWith('.doc')
-                      ? 'Word Document'
-                      : 'Text Document';
-                parts.push({
-                  text: `[Attached ${docLabel}: ${att.name}]\n${att.extractedText}`,
-                });
-              } else if (att?.data && att?.mimeType) {
+      const rawContents: Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
+      }> = [];
+
+      for (const msg of messages) {
+        const parts: Array<
+          { text: string } | { inlineData: { mimeType: string; data: string } }
+        > = [];
+        let hasAudioAttachment = false;
+
+        if (Array.isArray(msg.attachments)) {
+          for (const att of msg.attachments) {
+            const rawAttachmentData =
+              att?.data || (att as { base64Data?: string })?.base64Data || '';
+
+            if (att?.extractedText && att.extractedText.trim()) {
+              const lowerName = (att.name || '').toLowerCase();
+              const docLabel =
+                att.kind === 'pptx' ||
+                lowerName.endsWith('.pptx') ||
+                lowerName.endsWith('.ppt')
+                  ? 'Presentation'
+                  : att.kind === 'docx' ||
+                      lowerName.endsWith('.docx') ||
+                      lowerName.endsWith('.doc')
+                    ? 'Word Document'
+                    : 'Text Document';
+              parts.push({
+                text: `[Attached ${docLabel}: ${att.name}]\n${att.extractedText}`,
+              });
+            } else if (rawAttachmentData && (att?.mimeType || att?.kind === 'audio')) {
+              const rawMime = att.mimeType || (att.kind === 'audio' ? 'audio/webm' : '');
+              const baseMime = String(rawMime).split(';')[0].trim().toLowerCase();
+              const normalizedMime =
+                baseMime === 'audio/x-m4a' || baseMime === 'audio/m4a'
+                  ? 'audio/mp4'
+                  : baseMime === 'audio/x-wav' || baseMime === 'audio/wave'
+                    ? 'audio/wav'
+                    : baseMime;
+              const rawData = String(rawAttachmentData).trim();
+              const commaIdx = rawData.indexOf(',');
+              const cleanData =
+                rawData.startsWith('data:') && commaIdx >= 0
+                  ? rawData.slice(commaIdx + 1)
+                  : rawData;
+              if (normalizedMime && cleanData) {
+                const isAudioPart = att.kind === 'audio' || normalizedMime.startsWith('audio/');
+                if (isAudioPart) {
+                  if (Buffer.from(cleanData, 'base64').length < 64) {
+                    res.status(400).json({
+                      error: 'The recorded audio clip was empty. Please try recording again.',
+                    });
+                    return;
+                  }
+                  hasAudioAttachment = true;
+                }
                 parts.push({
                   inlineData: {
-                    mimeType: att.mimeType,
-                    data: att.data,
+                    data: cleanData,
+                    mimeType: normalizedMime,
                   },
                 });
               }
             }
           }
-          if (msg.text && msg.text.trim()) {
-            parts.push({ text: msg.text });
-          } else if (parts.length > 0) {
-            parts.push({
-              text: 'Please analyze the attached study material and help me understand it.',
-            });
-          }
-          return {
+        }
+        if (msg.text && msg.text.trim()) {
+          parts.push({ text: msg.text.trim() });
+        } else if (parts.length > 0) {
+          parts.push({
+            text: hasAudioAttachment
+              ? 'Listen directly to my spoken audio question (it may be in English, Telugu, Tamil, Hindi, or mixed languages) and respond naturally.'
+              : 'Please analyze the attached study material and help me understand it.',
+          });
+        }
+        if (parts.length > 0) {
+          rawContents.push({
             role: msg.role === 'assistant' ? ('model' as const) : ('user' as const),
             parts,
-          };
-        })
-        .filter((turn) => turn.parts.length > 0);
+          });
+        }
+      }
 
       // Merge consecutive same-role turns so Gemini always sees alternating user/model turns
       const contents: Array<{
@@ -813,51 +1038,60 @@ async function startServer() {
 
         try {
           const response = await generateWithModelFallback((model) =>
-            ai.models.generateContent({
-              model,
-              contents,
-              config: {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    message: {
-                      type: Type.STRING,
-                      description:
-                        'Warm conversational Markdown check-in message congratulating the student and asking how the focus block went.',
-                    },
-                    quiz: {
+            withAbortableTimeout(
+              (abortSignal) =>
+                ai.models.generateContent({
+                  model,
+                  contents,
+                  config: {
+                    systemInstruction,
+                    abortSignal,
+                    ...(model === MODEL_NAME
+                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                      : {}),
+                    responseMimeType: 'application/json',
+                    responseSchema: {
                       type: Type.OBJECT,
                       properties: {
-                        intro: {
+                        message: {
                           type: Type.STRING,
-                          description: 'Brief 1-sentence intro to the 2-question mini-quiz.',
+                          description:
+                            'Warm conversational Markdown check-in message congratulating the student and asking how the focus block went.',
                         },
-                        questions: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              question: { type: Type.STRING },
-                              options: {
-                                type: Type.ARRAY,
-                                items: { type: Type.STRING },
-                              },
-                              correctIndex: { type: Type.INTEGER },
-                              explanation: { type: Type.STRING },
+                        quiz: {
+                          type: Type.OBJECT,
+                          properties: {
+                            intro: {
+                              type: Type.STRING,
+                              description: 'Brief 1-sentence intro to the 2-question mini-quiz.',
                             },
-                            required: ['question', 'options', 'correctIndex', 'explanation'],
+                            questions: {
+                              type: Type.ARRAY,
+                              items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  question: { type: Type.STRING },
+                                  options: {
+                                    type: Type.ARRAY,
+                                    items: { type: Type.STRING },
+                                  },
+                                  correctIndex: { type: Type.INTEGER },
+                                  explanation: { type: Type.STRING },
+                                },
+                                required: ['question', 'options', 'correctIndex', 'explanation'],
+                              },
+                            },
                           },
+                          required: ['intro', 'questions'],
                         },
                       },
-                      required: ['intro', 'questions'],
+                      required: ['message', 'quiz'],
                     },
                   },
-                  required: ['message', 'quiz'],
-                },
-              },
-            })
+                }),
+              28000,
+              `Break check-in (${model})`
+            )
           );
 
           const rawJson = (response.text ?? '{}').trim();
@@ -924,13 +1158,22 @@ async function startServer() {
       let replyText = '';
       try {
         const response = await generateWithModelFallback((model) =>
-          ai.models.generateContent({
-            model,
-            contents,
-            config: {
-              systemInstruction,
-            },
-          })
+          withAbortableTimeout(
+            (abortSignal) =>
+              ai.models.generateContent({
+                model,
+                contents,
+                config: {
+                  systemInstruction,
+                  abortSignal,
+                  ...(model === MODEL_NAME
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                },
+              }),
+            24000,
+            `Chat generation (${model})`
+          )
         );
         replyText = response.text || '';
       } catch (primaryErr: unknown) {
@@ -944,7 +1187,9 @@ async function startServer() {
               systemInstruction,
               contents
             );
-          } catch {
+          } catch (liveErr: unknown) {
+            const liveMsg = liveErr instanceof Error ? liveErr.message : String(liveErr);
+            console.info('[Gemini live fallback unavailable]:', liveMsg.slice(0, 200));
             throw primaryErr;
           }
         } else {
@@ -957,7 +1202,7 @@ async function startServer() {
       });
     } catch (error: unknown) {
       const { status, userMessage } = formatFriendlyGeminiError(error);
-      if (status === 429 || status === 503) {
+      if (status === 429 || status === 503 || status === 504) {
         console.info(`Gemini chat rate/availability notice (${status}).`);
       } else {
         console.error('Gemini API error:', error);
@@ -1050,7 +1295,7 @@ async function startServer() {
           '- If the latest audio clip is silent, empty, breathing, ambient noise, or contains no intelligible spoken human words, you MUST set isSilence=true, userTranscript="", reply="", detectedLangCode="en". Never invent or echo instructions as userTranscript.',
           '- Otherwise set isSilence=false:',
           '  1) userTranscript: verbatim transcript of what the student actually spoke in the exact language(s) they used (use authentic native script for regional/non-Latin languages where appropriate, or natural code-switching if they mixed languages).',
-          '  2) reply: respond warmly, concisely, and naturally as Cadence in the SAME language(s) / mixed style the student spoke (1-3 crisp spoken-friendly sentences; avoid Markdown tables, code blocks, or heavy formatting so it sounds great read aloud).',
+          '  2) reply: respond warmly, concisely, and naturally as Cadence in the SAME language(s) / mixed style the student spoke (1-2 concise spoken sentences max; avoid Markdown tables, code blocks, or heavy formatting so it sounds great read aloud).',
           '  3) detectedLangCode: primary ISO 639-1 language code of your reply (e.g. "en", "te", "ta", "hi", "kn", "ml", "es", "fr", "de", "ja", "ko", "zh", "pt", "it", "ar") or "multi" if heavily mixed.',
         ].join('\n'),
       ].join('\n\n');
@@ -1096,42 +1341,116 @@ async function startServer() {
         contents.push({ role: 'user', parts: audioUserParts });
       }
 
-      const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents,
-          config: {
-            systemInstruction: liveVoiceInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                isSilence: { type: Type.BOOLEAN },
-                userTranscript: { type: Type.STRING },
-                reply: { type: Type.STRING },
-                detectedLangCode: { type: Type.STRING },
-              },
-              required: ['isSilence', 'userTranscript', 'reply', 'detectedLangCode'],
-            },
-          },
-        })
-      );
-
       let parsed: {
         isSilence?: boolean;
         userTranscript?: string;
         reply?: string;
         detectedLangCode?: string;
       } = {};
+
       try {
-        parsed = JSON.parse((response.text ?? '{}').trim()) as typeof parsed;
-      } catch {
-        parsed = {
-          isSilence: false,
-          userTranscript: 'Spoken message',
-          reply: response.text?.trim() || 'Could you repeat that once more?',
-          detectedLangCode: 'auto',
-        };
+        const response = await generateWithModelFallback((model) =>
+          withAbortableTimeout(
+            (abortSignal) =>
+              ai.models.generateContent({
+                model,
+                contents,
+                config: {
+                  systemInstruction: liveVoiceInstruction,
+                  abortSignal,
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      isSilence: { type: Type.BOOLEAN },
+                      userTranscript: { type: Type.STRING },
+                      reply: { type: Type.STRING },
+                      detectedLangCode: { type: Type.STRING },
+                    },
+                    required: ['isSilence', 'userTranscript', 'reply', 'detectedLangCode'],
+                  },
+                },
+              }),
+            22000,
+            `Live turn (${model})`
+          )
+        );
+        try {
+          parsed = JSON.parse((response.text ?? '{}').trim()) as typeof parsed;
+        } catch {
+          parsed = {
+            isSilence: false,
+            userTranscript: 'Spoken message',
+            reply: response.text?.trim() || 'Could you repeat that once more?',
+            detectedLangCode: 'auto',
+          };
+        }
+      } catch (primaryLiveErr: unknown) {
+        if (
+          (isTransientError(primaryLiveErr) || isQuotaExhaustedError(primaryLiveErr)) &&
+          process.env.GEMINI_API_KEY
+        ) {
+          const liveAi = new GoogleGenAI({
+            apiKey: process.env.GEMINI_API_KEY,
+            apiVersion: 'v1beta',
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
+            },
+          });
+          const txResp = await withAbortableTimeout(
+            (abortSignal) =>
+              liveAi.models.generateContent({
+                model: 'gemini-3.5-transcribe',
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType,
+                        data: audioBase64,
+                      },
+                    },
+                    {
+                      text: 'Transcribe this spoken audio verbatim in the exact language(s) spoken. Output only the transcript, or [inaudible] if silent or non-speech.',
+                    },
+                  ],
+                },
+                config: {
+                  abortSignal,
+                },
+              }),
+            15000,
+            'Live turn transcription fallback'
+          );
+          const txText = (txResp.text ?? '').trim();
+          if (!txText || /^\[?inaudible\]?$/i.test(txText)) {
+            parsed = {
+              isSilence: true,
+              userTranscript: '',
+              reply: '',
+              detectedLangCode: 'en',
+            };
+          } else {
+            const liveReply = await chatViaLiveApiFallback(
+              process.env.GEMINI_API_KEY,
+              `${baseSystemInstruction}\n\nKeep your spoken reply warm, direct, and concise (1-2 short sentences max) in the same language(s) the student spoke.`,
+              [
+                ...contents.slice(0, -1),
+                { role: 'user', parts: [{ text: txText }] },
+              ]
+            );
+            parsed = {
+              isSilence: false,
+              userTranscript: txText,
+              reply: liveReply,
+              detectedLangCode: 'auto',
+            };
+          }
+        } else {
+          throw primaryLiveErr;
+        }
       }
 
       const userTranscript = (parsed.userTranscript || '').trim();
@@ -1212,33 +1531,39 @@ async function startServer() {
         .join('\n\n');
 
       const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: extractionPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                memories: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      category: {
-                        type: Type.STRING,
-                        enum: ['topic', 'weak_area', 'goal', 'preference', 'context'],
+        withAbortableTimeout(
+          (abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: extractionPrompt,
+              config: {
+                abortSignal,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    memories: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          category: {
+                            type: Type.STRING,
+                            enum: ['topic', 'weak_area', 'goal', 'preference', 'context'],
+                          },
+                          content: { type: Type.STRING },
+                        },
+                        required: ['category', 'content'],
                       },
-                      content: { type: Type.STRING },
                     },
-                    required: ['category', 'content'],
                   },
+                  required: ['memories'],
                 },
               },
-              required: ['memories'],
-            },
-          },
-        })
+            }),
+          15000,
+          `Memory extraction (${model})`
+        )
       );
 
       const parsed = JSON.parse((response.text || '{}').trim()) as {
@@ -1350,30 +1675,36 @@ async function startServer() {
       });
 
       const runTtsRequest = (ttsModel: string) =>
-        ttsAi.models.generateContent({
-          model: ttsModel,
-          contents: [
-            {
-              role: 'user',
-              parts: [
+        withAbortableTimeout(
+          (abortSignal) =>
+            ttsAi.models.generateContent({
+              model: ttsModel,
+              contents: [
                 {
-                  text: clippedText,
-                  speechMetadata: {
-                    style,
-                  },
+                  role: 'user',
+                  parts: [
+                    {
+                      text: clippedText,
+                      speechMetadata: {
+                        style,
+                      },
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+              config: {
+                abortSignal,
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName },
+                  },
+                },
               },
-            },
-          },
-        });
+            }),
+          15000,
+          `TTS generation (${ttsModel})`
+        );
 
       const generateAudioPromise = (async (): Promise<CachedTtsEntry> => {
         let response;
@@ -1415,9 +1746,11 @@ async function startServer() {
               rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF';
             const isRawPcm =
               !hasRiffHeader && (rawMime.includes('pcm') || rawMime.includes('l16'));
+            const rateMatch = /rate=(\d+)/i.exec(rawMime);
+            const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
 
             const entry: CachedTtsEntry = {
-              audioBase64: isRawPcm ? wrapPcm24kMonoToWavBase64([rawBuf]) : base64Audio,
+              audioBase64: isRawPcm ? wrapPcmMonoToWavBase64([rawBuf], sampleRate) : base64Audio,
               mimeType: isRawPcm ? 'audio/wav' : audioPart?.inlineData?.mimeType || 'audio/wav',
               voiceName,
             };
@@ -1495,11 +1828,15 @@ async function startServer() {
 
     const svgSystemInstruction = [
       'You are an expert educational vector illustrator and SVG diagram designer for Cadence.',
-      'Generate a rich, well-proportioned, self-contained inline SVG vector graphic inside JSON.',
+      'Generate a rich, well-proportioned, self-contained inline SVG vector graphic.',
+      'OUTPUT FORMAT:',
+      '- First line: Caption: <warm 1-sentence caption in the user’s language>',
+      '- Immediately followed by the complete <svg viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg">...</svg> graphic.',
       'STRICT SVG RULES:',
       '- Root element MUST be <svg viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg">.',
       '- Start inside <svg> with a clean crisp white background <rect width="800" height="500" fill="#ffffff"/> (unless the user explicitly asks for a dark or colored background).',
       '- Use explicit SVG presentation attributes (fill, stroke, stroke-width, opacity, font-family="system-ui, -apple-system, \'Segoe UI\', Roboto, \'Noto Sans\', sans-serif", font-size, font-weight, text-anchor) directly on SVG elements. Do NOT use <style>, <script>, <foreignObject>, or external image URLs.',
+      '- Never place raw unescaped <, >, or & inside <text> or <tspan> elements (use &lt;, &gt;, ≤, ≥, →, or &amp; instead) so the XML stays strictly valid.',
       '- Use <defs> with clean <linearGradient>, <radialGradient>, and <marker> arrowheads where helpful.',
       '- Keep all shapes and text neatly within x=30..770 and y=30..470 with generous spacing so labels NEVER overlap shapes or clip off edges.',
       '- For study diagrams, biology/anatomy, chemistry, physics schematics, cycles, or architectures: draw detailed, recognizable shapes, color-coded regions, crisp pointer lines/arrows, a clear title near the top, and accurate, legible labels (in the exact language requested by the user, e.g. English, Telugu, Tamil, Hindi, etc.).',
@@ -1509,7 +1846,6 @@ async function startServer() {
         : isRasterEdit
           ? '- FOLLOW-UP EDIT FROM IMAGE: Inspect the attached reference image carefully and recreate its visual structure as a crisp SVG while applying the user’s requested edit.'
           : '',
-      '- Also return a warm 1-sentence caption in the user’s language.',
     ]
       .filter(Boolean)
       .join('\n');
@@ -1525,73 +1861,63 @@ async function startServer() {
       .join('\n\n');
 
     const contents = params.previousImage
-      ? {
-          parts: [
-            {
-              inlineData: {
-                mimeType: params.previousImage.mimeType,
-                data: params.previousImage.data,
+      ? [
+          {
+            role: 'user' as const,
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.previousImage.mimeType,
+                  data: params.previousImage.data,
+                },
               },
-            },
-            { text: textPayload },
-          ],
-        }
-      : textPayload;
-
-    let rawJson = '';
-    try {
-      const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents,
-          config: {
-            systemInstruction: svgSystemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                svg: { type: Type.STRING },
-                caption: { type: Type.STRING },
-              },
-              required: ['svg', 'caption'],
-            },
+              { text: textPayload },
+            ],
           },
-        })
-      );
-      rawJson = (response.text || '').trim();
-    } catch (primaryErr: unknown) {
-      if (
-        (isTransientError(primaryErr) || isQuotaExhaustedError(primaryErr)) &&
-        process.env.GEMINI_API_KEY
-      ) {
-        const liveText = await chatViaLiveApiFallback(
-          process.env.GEMINI_API_KEY,
-          `${svgSystemInstruction}\nReturn ONLY raw JSON {"svg":"<svg ...>...</svg>","caption":"..."}.`,
-          [{ role: 'user', parts: [{ text: textPayload }] }]
-        );
-        rawJson = liveText.trim();
-      } else {
-        throw primaryErr;
-      }
-    }
+        ]
+      : [{ role: 'user' as const, parts: [{ text: textPayload }] }];
 
-    let svgCandidate = '';
+    const response = await generateWithModelFallback((model) =>
+      withAbortableTimeout(
+        (abortSignal) =>
+          ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction: svgSystemInstruction,
+              abortSignal,
+              ...(model === MODEL_NAME
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          }),
+        28000,
+        `SVG generation (${model})`
+      )
+    );
+    const rawOutput = (response.text || '').trim();
+
+    let svgCandidate = rawOutput;
     let caption = isSvgEdit || isRasterEdit
       ? 'Here is your updated visual diagram!'
       : 'Here is a visual diagram I created for you!';
 
-    try {
-      const cleanedJson = rawJson.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
-      const parsed = JSON.parse(cleanedJson) as { svg?: string; caption?: string };
-      if (typeof parsed.svg === 'string') {
-        svgCandidate = parsed.svg;
+    const captionMatch = rawOutput.match(/^\s*Caption:\s*(.+)$/im);
+    if (captionMatch?.[1]?.trim()) {
+      caption = captionMatch[1].trim();
+    } else {
+      try {
+        const cleanedJson = rawOutput.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleanedJson) as { svg?: string; caption?: string };
+        if (typeof parsed.svg === 'string') {
+          svgCandidate = parsed.svg;
+        }
+        if (typeof parsed.caption === 'string' && parsed.caption.trim()) {
+          caption = parsed.caption.trim();
+        }
+      } catch {
+        // Direct inline SVG text output
       }
-      if (typeof parsed.caption === 'string' && parsed.caption.trim()) {
-        caption = parsed.caption.trim();
-      }
-    } catch {
-      svgCandidate = rawJson;
     }
 
     const sanitized = sanitizeServerSvg(svgCandidate);
@@ -1702,24 +2028,27 @@ async function startServer() {
 
       if (Date.now() >= imageQuotaCooldownUntil) {
         try {
-          const expRes = await ai.models.generateContent({
-            model: FALLBACK_MODEL_NAME,
-            contents: expansionInput,
-            config: {
-              systemInstruction: expansionInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  expandedPrompt: { type: Type.STRING },
-                  visualType: { type: Type.STRING, enum: ['diagram', 'creative'] },
-                  caption: { type: Type.STRING },
+          const expRes = await withTimeout(
+            ai.models.generateContent({
+              model: FALLBACK_MODEL_NAME,
+              contents: expansionInput,
+              config: {
+                systemInstruction: expansionInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    expandedPrompt: { type: Type.STRING },
+                    visualType: { type: Type.STRING, enum: ['diagram', 'creative'] },
+                    caption: { type: Type.STRING },
+                  },
+                  required: ['expandedPrompt', 'visualType', 'caption'],
                 },
-                required: ['expandedPrompt', 'visualType', 'caption'],
               },
-            },
-          });
+            }),
+            10000,
+            'Image prompt expansion'
+          );
           const parsedExp = JSON.parse((expRes.text || '{}').trim()) as {
             expandedPrompt?: string;
             caption?: string;
@@ -1769,34 +2098,25 @@ async function startServer() {
       if (Date.now() >= imageQuotaCooldownUntil) {
         for (const candidate of imageModels) {
           try {
-            imageResponse = await ai.models.generateContent({
-              model: candidate.model,
-              contents: imageContents,
-              config: {
-                imageConfig: candidate.includeImageSize
-                  ? { aspectRatio: '4:3', imageSize: '1K' }
-                  : { aspectRatio: '4:3' },
-              },
-            });
+            imageResponse = await withTimeout(
+              ai.models.generateContent({
+                model: candidate.model,
+                contents: imageContents,
+                config: {
+                  imageConfig: candidate.includeImageSize
+                    ? { aspectRatio: '4:3', imageSize: '1K' }
+                    : { aspectRatio: '4:3' },
+                },
+              }),
+              14000,
+              `Image generation (${candidate.model})`
+            );
             break;
           } catch (err: unknown) {
             lastImageErr = err;
-            if (isTransientError(err)) {
-              await new Promise((r) => setTimeout(r, 450));
-              try {
-                imageResponse = await ai.models.generateContent({
-                  model: candidate.model,
-                  contents: imageContents,
-                  config: {
-                    imageConfig: candidate.includeImageSize
-                      ? { aspectRatio: '4:3', imageSize: '1K' }
-                      : { aspectRatio: '4:3' },
-                  },
-                });
-                break;
-              } catch (retryErr: unknown) {
-                lastImageErr = retryErr;
-              }
+            const errStatus = (err as { status?: unknown })?.status;
+            if (isQuotaExhaustedError(err) || errStatus === 403 || errStatus === 400) {
+              break;
             }
           }
         }
@@ -1902,7 +2222,299 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const liveWss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    const urlPath = (request.url || '').split('?')[0];
+    if (urlPath === '/api/live-ws') {
+      liveWss.handleUpgrade(request, socket, head, (ws) => {
+        liveWss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let connectTimeoutId: ReturnType<typeof setTimeout> | null = null;
+    let isConnecting = false;
+    let isClosed = false;
+    const pendingAudioChunks: string[] = [];
+
+    const closeAll = () => {
+      if (isClosed) return;
+      isClosed = true;
+      if (connectTimeoutId) {
+        clearTimeout(connectTimeoutId);
+        connectTimeoutId = null;
+      }
+      pendingAudioChunks.length = 0;
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // Ignore close errors
+        }
+        liveSession = null;
+      }
+    };
+
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (!isClosed && clientWs.readyState === clientWs.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {
+          // Ignore send errors on closing socket
+        }
+      }
+    };
+
+    clientWs.on('message', (rawData) => {
+      if (isClosed) return;
+      let msg: {
+        type?: string;
+        data?: string;
+        voiceGender?: 'male' | 'female';
+        mode?: 'focus' | 'shortBreak' | 'longBreak';
+        personality?: TutorPersonality;
+        energyLevel?: EnergyLevel;
+        activeTopic?: string;
+        extractedConcepts?: string[];
+        longTermMemory?: MemoryItemPayload[];
+        completedPomodoros?: number;
+        clientClock?: ClientClockPayload;
+        messages?: IncomingMessage[];
+      };
+      try {
+        msg = JSON.parse(rawData.toString()) as typeof msg;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+        if (liveSession) {
+          try {
+            liveSession.sendRealtimeInput({
+              audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } catch {
+            // Ignore write errors on closed session
+          }
+        } else if (isConnecting) {
+          if (pendingAudioChunks.length < 50) {
+            pendingAudioChunks.push(msg.data);
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'stop') {
+        closeAll();
+        return;
+      }
+
+      if (msg.type === 'start' && !liveSession && !isConnecting) {
+        const apiKey = process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+          sendJson({ type: 'error', error: 'GEMINI_API_KEY is not configured.' });
+          closeAll();
+          return;
+        }
+
+        isConnecting = true;
+        const voiceName = msg.voiceGender === 'male' ? 'Charon' : 'Kore';
+        const mode = msg.mode || 'focus';
+        const personality: TutorPersonality =
+          msg.personality === 'socratic' ||
+          msg.personality === 'concise' ||
+          msg.personality === 'storyteller' ||
+          msg.personality === 'mimic'
+            ? msg.personality
+            : 'coach';
+        const energyLevel: EnergyLevel =
+          msg.energyLevel === 'energized' || msg.energyLevel === 'tired'
+            ? msg.energyLevel
+            : 'normal';
+        const activeTopic = typeof msg.activeTopic === 'string' ? msg.activeTopic : '';
+        const extractedConcepts = Array.isArray(msg.extractedConcepts)
+          ? msg.extractedConcepts.slice(0, 8).map(String)
+          : [];
+        const longTermMemory = Array.isArray(msg.longTermMemory) ? msg.longTermMemory : [];
+        const completedPomodoros =
+          typeof msg.completedPomodoros === 'number' ? msg.completedPomodoros : 0;
+
+        const baseSystemInstruction = buildSystemInstruction(
+          mode,
+          personality,
+          energyLevel,
+          activeTopic,
+          extractedConcepts,
+          completedPomodoros,
+          false,
+          longTermMemory,
+          msg.clientClock
+        );
+
+        const recentHistory = Array.isArray(msg.messages)
+          ? msg.messages
+              .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+              .slice(-8)
+              .map(
+                (m) =>
+                  `${m.role === 'assistant' ? 'Cadence' : 'Student'}: ${m.text
+                    .trim()
+                    .slice(0, 220)}`
+              )
+              .join('\n')
+          : '';
+
+        const liveStreamInstruction = [
+          baseSystemInstruction,
+          recentHistory ? `RECENT CONVERSATION CONTEXT:\n${recentHistory}` : '',
+          [
+            'REAL-TIME LIVE TALK VOICE RULES (CRITICAL):',
+            '- You are in a live real-time spoken voice call with the student.',
+            '- Keep every spoken response concise and natural: 1-2 short sentences max (under 35 words) so conversation feels instantaneous.',
+            '- Automatically detect and respond in the exact language(s) or mixed/code-switched style the student speaks (English, Telugu, Tamil, Hindi, Kannada, Malayalam, Spanish, French, etc.).',
+            '- Never read Markdown syntax, bullet symbols, or emojis aloud; speak cleanly and warmly.',
+          ].join('\n'),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const liveAi = new GoogleGenAI({
+          apiKey,
+          apiVersion: 'v1beta',
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        });
+
+        connectTimeoutId = setTimeout(() => {
+          connectTimeoutId = null;
+          if (isConnecting && !isClosed && !liveSession) {
+            isConnecting = false;
+            sendJson({
+              type: 'error',
+              error: 'Live voice connection timed out. Switching to voice turn fallback.',
+            });
+            closeAll();
+          }
+        }, 12000);
+
+        liveAi.live
+          .connect({
+            model: 'gemini-3.8-live',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+              systemInstruction: liveStreamInstruction,
+            },
+            callbacks: {
+              onmessage: (message: LiveServerMessage) => {
+                if (isClosed) return;
+                const content = message.serverContent;
+                if (content?.inputTranscription?.text) {
+                  sendJson({
+                    type: 'inputTranscript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+                if (content?.outputTranscription?.text) {
+                  sendJson({
+                    type: 'outputTranscript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendJson({
+                      type: 'audio',
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+                if (content?.interrupted) {
+                  sendJson({ type: 'interrupted' });
+                }
+                if (content?.turnComplete) {
+                  sendJson({ type: 'turnComplete' });
+                }
+              },
+              onerror: (errEvent: unknown) => {
+                const errMsg =
+                  errEvent instanceof Error
+                    ? errEvent.message
+                    : typeof (errEvent as { message?: unknown })?.message === 'string'
+                      ? String((errEvent as { message: string }).message)
+                      : 'Live voice stream encountered an error.';
+                sendJson({ type: 'error', error: errMsg });
+              },
+              onclose: () => {
+                if (!isClosed) {
+                  sendJson({ type: 'closed' });
+                  closeAll();
+                }
+              },
+            },
+          })
+          .then((session) => {
+            if (connectTimeoutId) {
+              clearTimeout(connectTimeoutId);
+              connectTimeoutId = null;
+            }
+            isConnecting = false;
+            if (isClosed || clientWs.readyState !== clientWs.OPEN) {
+              try {
+                session.close();
+              } catch {
+                // Ignore close error
+              }
+              return;
+            }
+            liveSession = session;
+            sendJson({ type: 'ready' });
+            while (pendingAudioChunks.length > 0 && liveSession && !isClosed) {
+              const chunk = pendingAudioChunks.shift();
+              if (chunk) {
+                try {
+                  liveSession.sendRealtimeInput({
+                    audio: { data: chunk, mimeType: 'audio/pcm;rate=16000' },
+                  });
+                } catch {
+                  break;
+                }
+              }
+            }
+          })
+          .catch((err: unknown) => {
+            if (connectTimeoutId) {
+              clearTimeout(connectTimeoutId);
+              connectTimeoutId = null;
+            }
+            isConnecting = false;
+            const { userMessage } = formatFriendlyGeminiError(err);
+            sendJson({ type: 'error', error: userMessage });
+            closeAll();
+          });
+      }
+    });
+
+    clientWs.on('close', closeAll);
+    clientWs.on('error', closeAll);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Cadence server listening on http://0.0.0.0:${PORT}`);
   });
 }

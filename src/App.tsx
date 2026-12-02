@@ -35,7 +35,11 @@ import {
 } from './lib/studyStorage';
 import { usePomodoroTimer } from './hooks/usePomodoroTimer';
 import { useVoiceRecorder } from './hooks/useVoiceRecorder';
-import { useLiveTalk, type LiveTurnResult } from './hooks/useLiveTalk';
+import {
+  useLiveTalk,
+  type LiveSessionContextPayload,
+  type LiveTurnResult,
+} from './hooks/useLiveTalk';
 import { saveVoiceGender, useSpeechSynthesis } from './hooks/useSpeechSynthesis';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TopBar } from './components/TopBar';
@@ -112,6 +116,17 @@ function loadInitialInactivityMinutes(): number {
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function revokeMessageAttachmentUrls(list: ChatMessage[]): void {
+  for (const msg of list) {
+    if (!msg.attachments) continue;
+    for (const att of msg.attachments) {
+      if (att.previewUrl && att.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+    }
+  }
 }
 
 function deriveTitle(text: string, attachments: AttachmentItem[], topic: string): string {
@@ -244,6 +259,10 @@ function StudyBuddyApp() {
   const [localStorageHydrated, setLocalStorageHydrated] = useState(false);
   const [totalCloudPomodoros, setTotalCloudPomodoros] = useState(0);
   const [totalFocusMinutes, setTotalFocusMinutes] = useState(0);
+  const totalCloudPomodorosRef = useRef(totalCloudPomodoros);
+  totalCloudPomodorosRef.current = totalCloudPomodoros;
+  const totalFocusMinutesRef = useRef(totalFocusMinutes);
+  totalFocusMinutesRef.current = totalFocusMinutes;
 
   const [theme, setTheme] = useState<ThemeMode>(loadSavedTheme);
   const [isSending, setIsSending] = useState(false);
@@ -310,6 +329,8 @@ function StudyBuddyApp() {
     clearSpeechError,
   } = useSpeechSynthesis();
 
+  const voiceGenderRef = useRef(voiceGender);
+  voiceGenderRef.current = voiceGender;
   const [savedVoiceGender, setSavedVoiceGender] = useState(() => voiceGender);
   const lastLiveAssistantMsgIdRef = useRef<string | null>(null);
 
@@ -379,27 +400,69 @@ function StudyBuddyApp() {
     };
   }, []);
 
-  // Persist local chat state encrypted with AES-GCM (debounced to avoid blocking mobile UI frames)
+  // Persist local chat state encrypted with AES-GCM during idle frames
+  const latestChatPayloadRef = useRef<{
+    sessionId: string;
+    topic: string;
+    messages: ChatMessage[];
+  } | null>(null);
+
   useEffect(() => {
     if (!localStorageHydrated) return;
-    if (messages.length === 0 && !activeTopic.trim()) return;
+    if (messages.length === 0 && !activeTopic.trim()) {
+      latestChatPayloadRef.current = null;
+      return;
+    }
     const payload = {
       sessionId: activeSessionId,
       topic: activeTopic,
       messages,
     };
+    latestChatPayloadRef.current = payload;
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(
+        () => {
+          void saveEncryptedChatState(payload);
+        },
+        { timeout: 2000 }
+      );
+      return () => {
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+
     const timerId = window.setTimeout(() => {
       void saveEncryptedChatState(payload);
-    }, 600);
+    }, 900);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [localStorageHydrated, activeSessionId, activeTopic, messages]);
+
+  useEffect(() => {
+    if (!localStorageHydrated) return;
     const flush = () => {
-      void saveEncryptedChatState(payload);
+      if (latestChatPayloadRef.current) {
+        void saveEncryptedChatState(latestChatPayloadRef.current);
+      }
     };
     window.addEventListener('pagehide', flush, { passive: true });
     return () => {
-      window.clearTimeout(timerId);
       window.removeEventListener('pagehide', flush);
     };
-  }, [localStorageHydrated, activeSessionId, activeTopic, messages]);
+  }, [localStorageHydrated]);
+
+  useEffect(() => {
+    return () => {
+      revokeMessageAttachmentUrls(messagesRef.current);
+    };
+  }, []);
 
   const handleInactivityMinutesChange = useCallback((mins: number) => {
     setInactivityMinutes(mins);
@@ -429,46 +492,64 @@ function StudyBuddyApp() {
       newCompletedCount: number,
       currentSettings: { demoMode: boolean; focusMinutes: number }
     ) => {
+      const sessId = activeSessionIdRef.current;
       setIsSending(true);
       setChatError(null);
       awaitingUserReplyRef.current = false;
 
       try {
-        const historyPayload = messagesRef.current
+        const recentHistory = messagesRef.current
           .filter((m) => !m.isNudge && !m.sendFailed)
-          .slice(-14)
-          .map((m) => ({
-            role: m.role,
-            text: m.text,
-            attachments: m.attachments?.map((a) => ({
+          .slice(-14);
+        const historyPayload = recentHistory.map((m, idx) => ({
+          role: m.role,
+          text: m.text,
+          attachments: m.attachments?.map((a) => {
+            const keepBinary = idx >= recentHistory.length - 2 && a.kind !== 'audio';
+            return {
               name: a.name,
               mimeType: a.mimeType,
               kind: a.kind,
-              data: a.base64Data,
-              extractedText: a.extractedText,
-            })),
-          }));
-
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: historyPayload,
-            mode: nextBreakMode,
-            personality: personalityRef.current,
-            energyLevel: energyLevelRef.current,
-            activeTopic: activeTopicRef.current,
-            extractedConcepts: extractKeyConcepts(messagesRef.current, 6),
-            longTermMemory: memoriesRef.current.slice(0, 20).map((m) => ({
-              category: m.category,
-              content: m.content,
-            })),
-            completedPomodoros: newCompletedCount,
-            isBreakCheckIn: true,
-            breakType: nextBreakMode,
-            clientClock: getClientClockContext(),
+              data: keepBinary ? a.base64Data : '',
+              extractedText:
+                a.extractedText ||
+                (keepBinary
+                  ? undefined
+                  : a.transcript
+                    ? `[Spoken audio transcript: ${a.transcript}]`
+                    : `[Previously shared ${a.kind}: ${a.name}]`),
+            };
           }),
-        });
+        }));
+
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 75000);
+        let res: Response;
+        try {
+          res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              messages: historyPayload,
+              mode: nextBreakMode,
+              personality: personalityRef.current,
+              energyLevel: energyLevelRef.current,
+              activeTopic: activeTopicRef.current,
+              extractedConcepts: extractKeyConcepts(messagesRef.current, 6),
+              longTermMemory: memoriesRef.current.slice(0, 20).map((m) => ({
+                category: m.category,
+                content: m.content,
+              })),
+              completedPomodoros: newCompletedCount,
+              isBreakCheckIn: true,
+              breakType: nextBreakMode,
+              clientClock: getClientClockContext(),
+            }),
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
 
         const rawText = await res.text();
         let data: { text?: string; quiz?: QuizData; error?: string } = {};
@@ -495,29 +576,40 @@ function StudyBuddyApp() {
           quiz: data.quiz as QuizData | undefined,
         };
 
-        setMessages((prev) => [...prev, checkInMsg]);
-        markAssistantTurnPosted();
+        const sameSession = activeSessionIdRef.current === sessId;
+        if (sameSession) {
+          setMessages((prev) => [...prev, checkInMsg]);
+          markAssistantTurnPosted();
+        }
 
         if (user && user.emailVerified) {
-          const sessId = activeSessionIdRef.current;
           try {
-            if (!sessionCreatedRef.current) {
-              await createStudySession(
-                user.uid,
-                sessId,
-                deriveTitle('', [], activeTopicRef.current),
-                activeTopicRef.current
-              );
-              sessionCreatedRef.current = true;
-              setSessionCreatedInCloud(true);
+            if (sameSession && activeSessionIdRef.current === sessId) {
+              let createdOk = sessionCreatedRef.current;
+              if (!createdOk) {
+                createdOk = await createStudySession(
+                  user.uid,
+                  sessId,
+                  deriveTitle('', [], activeTopicRef.current),
+                  activeTopicRef.current
+                );
+                if (createdOk && activeSessionIdRef.current === sessId) {
+                  sessionCreatedRef.current = true;
+                  setSessionCreatedInCloud(true);
+                }
+              }
+              if (createdOk && activeSessionIdRef.current === sessId) {
+                await saveChatMessage(user.uid, sessId, checkInMsg);
+                await updateStudySessionMeta(user.uid, sessId, {
+                  completedPomodoros: newCompletedCount,
+                });
+              }
             }
-            await saveChatMessage(user.uid, sessId, checkInMsg);
-            await updateStudySessionMeta(user.uid, sessId, {
-              completedPomodoros: newCompletedCount,
-            });
-            const nextTotal = totalCloudPomodoros + 1;
+            const nextTotal = totalCloudPomodorosRef.current + 1;
             const addedMins = currentSettings.demoMode ? 1 : currentSettings.focusMinutes;
-            const nextMins = totalFocusMinutes + addedMins;
+            const nextMins = totalFocusMinutesRef.current + addedMins;
+            totalCloudPomodorosRef.current = nextTotal;
+            totalFocusMinutesRef.current = nextMins;
             setTotalCloudPomodoros(nextTotal);
             setTotalFocusMinutes(nextMins);
             await updateUserPomodoroStats(user.uid, nextTotal, nextMins);
@@ -526,14 +618,19 @@ function StudyBuddyApp() {
           }
         }
       } catch (err) {
-        setChatError(
-          formatUserFacingError(err, 'Break check-in could not be generated.')
-        );
+        if (activeSessionIdRef.current === sessId) {
+          const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+          setChatError(
+            isTimeout
+              ? 'Break check-in timed out. Please try again.'
+              : formatUserFacingError(err, 'Break check-in could not be generated.')
+          );
+        }
       } finally {
         setIsSending(false);
       }
     },
-    [user, totalCloudPomodoros, totalFocusMinutes, markAssistantTurnPosted]
+    [user, markAssistantTurnPosted]
   );
 
   const timer = usePomodoroTimer({
@@ -615,25 +712,26 @@ function StudyBuddyApp() {
   }, []);
 
   // Subscribe to saved study sessions when verified user is signed in
+  const userUid = user?.uid ?? null;
   useEffect(() => {
-    if (!authReady || !user || !user.emailVerified) {
+    if (!authReady || !userUid || !isCloudSynced) {
       setSessions([]);
       return;
     }
 
-    const unsub = subscribeUserSessions(user.uid, (loadedSessions) => {
+    const unsub = subscribeUserSessions(userUid, (loadedSessions) => {
       setSessions(loadedSessions);
     });
     return () => unsub();
-  }, [authReady, user]);
+  }, [authReady, userUid, isCloudSynced]);
 
   // Subscribe to messages of an existing cloud session
   useEffect(() => {
-    if (!authReady || !user || !user.emailVerified || !sessionCreatedInCloud) {
+    if (!authReady || !userUid || !isCloudSynced || !sessionCreatedInCloud) {
       return;
     }
 
-    const unsub = subscribeSessionMessages(user.uid, activeSessionId, (loadedMessages) => {
+    const unsub = subscribeSessionMessages(userUid, activeSessionId, (loadedMessages) => {
       setMessages((prev) => {
         const localAttachmentsById = new Map<string, AttachmentItem[]>();
         const localGeneratedImagesById = new Map<string, ChatMessage['generatedImage']>();
@@ -645,14 +743,14 @@ function StudyBuddyApp() {
             localGeneratedImagesById.set(m.id, m.generatedImage);
           }
         });
-        const localTransient = prev.filter((m) => m.isNudge || m.sendFailed);
         const merged: ChatMessage[] = loadedMessages.map((m) => ({
           ...m,
           attachments: localAttachmentsById.get(m.id),
           generatedImage: localGeneratedImagesById.get(m.id),
         }));
-        for (const item of localTransient) {
-          if (!merged.some((m) => m.id === item.id)) {
+        const loadedIds = new Set(merged.map((m) => m.id));
+        for (const item of prev) {
+          if (!loadedIds.has(item.id)) {
             merged.push(item);
           }
         }
@@ -661,7 +759,7 @@ function StudyBuddyApp() {
     });
 
     return () => unsub();
-  }, [authReady, user, activeSessionId, sessionCreatedInCloud]);
+  }, [authReady, userUid, isCloudSynced, activeSessionId, sessionCreatedInCloud]);
 
   const runBackgroundMemoryExtraction = useCallback(
     async (userMessage: string, assistantMessage: string, topic: string) => {
@@ -749,15 +847,19 @@ function StudyBuddyApp() {
 
       if (retryMessageId) {
         const existing = messagesRef.current.find((m) => m.id === retryMessageId);
+        const resolvedAttachments = existing?.attachments ?? attachments;
+        const resolvedText = (existing?.text ?? text).trim();
         targetMsg = {
           id: existing?.id || retryMessageId,
           role: 'user',
-          text: existing?.text || text || 'Please help me analyze these study materials.',
+          text:
+            resolvedText ||
+            (resolvedAttachments.length > 0 ? '' : 'Please help me analyze these study materials.'),
           createdAtMs: Date.now(),
-          attachments: existing?.attachments ?? attachments,
+          attachments: resolvedAttachments,
           attachmentLabels:
             existing?.attachmentLabels ??
-            attachments.map((a) => `${getFileBadgeLabel(a.name, a.kind)}: ${a.name}`),
+            resolvedAttachments.map((a) => `${getFileBadgeLabel(a.name, a.kind)}: ${a.name}`),
           sendFailed: false,
           errorReason: undefined,
         };
@@ -765,10 +867,13 @@ function StudyBuddyApp() {
           m.id === retryMessageId ? targetMsg : m
         );
       } else {
+        const trimmedText = text.trim();
         targetMsg = {
           id: makeId('msg'),
           role: 'user',
-          text: text || 'Please help me analyze these study materials.',
+          text:
+            trimmedText ||
+            (attachments.length > 0 ? '' : 'Please help me analyze these study materials.'),
           createdAtMs: Date.now(),
           attachments,
           attachmentLabels: attachments.map(
@@ -887,23 +992,39 @@ function StudyBuddyApp() {
             };
           }
         } else {
-          const apiMessages = updatedHistory
+          const recentApiSlice = updatedHistory
             .filter((m) => !m.isNudge && !m.sendFailed)
-            .slice(-16)
-            .map((m) => ({
+            .slice(-16);
+          const apiMessages = recentApiSlice.map((m, idx) => {
+            const isLatestTurn = idx === recentApiSlice.length - 1;
+            const isRecentVisualTurn = idx >= recentApiSlice.length - 4;
+            return {
               role: m.role,
               text: m.text,
-              attachments: m.attachments?.map((a) => ({
-                name: a.name,
-                mimeType: a.mimeType,
-                kind: a.kind,
-                data: a.base64Data,
-                extractedText: a.extractedText,
-              })),
-            }));
+              attachments: m.attachments?.map((a) => {
+                const keepBinaryData =
+                  isLatestTurn || (isRecentVisualTurn && a.kind !== 'audio');
+                return {
+                  name: a.name,
+                  mimeType: a.mimeType
+                    ? a.mimeType.split(';')[0].trim().toLowerCase()
+                    : a.mimeType,
+                  kind: a.kind,
+                  data: keepBinaryData ? a.base64Data : '',
+                  extractedText:
+                    a.extractedText ||
+                    (keepBinaryData
+                      ? undefined
+                      : a.transcript
+                        ? `[Spoken audio transcript: ${a.transcript}]`
+                        : `[Earlier ${a.kind} attachment: ${a.name}]`),
+                };
+              }),
+            };
+          });
 
           const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), 60000);
+          const timeoutId = window.setTimeout(() => controller.abort(), 75000);
           let res: Response;
           try {
             res = await fetch('/api/chat', {
@@ -956,6 +1077,10 @@ function StudyBuddyApp() {
           };
         }
 
+        if (activeSessionIdRef.current !== sessId) {
+          return;
+        }
+
         setMessages((prev) => [...prev, assistantMsg]);
         markAssistantTurnPosted();
 
@@ -963,18 +1088,23 @@ function StudyBuddyApp() {
 
         if (user && user.emailVerified) {
           try {
-            if (!sessionCreatedRef.current) {
-              await createStudySession(
+            let createdOk = sessionCreatedRef.current;
+            if (!createdOk) {
+              createdOk = await createStudySession(
                 user.uid,
                 sessId,
                 deriveTitle(targetMsg.text, targetMsg.attachments || [], nextTopic),
                 nextTopic
               );
-              sessionCreatedRef.current = true;
-              setSessionCreatedInCloud(true);
+              if (createdOk && activeSessionIdRef.current === sessId) {
+                sessionCreatedRef.current = true;
+                setSessionCreatedInCloud(true);
+              }
             }
-            await saveChatMessage(user.uid, sessId, targetMsg);
-            await saveChatMessage(user.uid, sessId, assistantMsg);
+            if (createdOk && activeSessionIdRef.current === sessId) {
+              await saveChatMessage(user.uid, sessId, targetMsg);
+              await saveChatMessage(user.uid, sessId, assistantMsg);
+            }
           } catch (cloudErr) {
             console.warn('Cloud sync failed for study turn:', cloudErr);
           }
@@ -1005,6 +1135,112 @@ function StudyBuddyApp() {
       user,
       mergeAndSaveMemories,
       markAssistantTurnPosted,
+      runBackgroundMemoryExtraction,
+    ]
+  );
+
+  const getLiveSessionContext = useCallback((): LiveSessionContextPayload => {
+    return {
+      voiceGender: voiceGenderRef.current,
+      mode: timerRef.current.mode,
+      personality: personalityRef.current,
+      energyLevel: energyLevelRef.current,
+      activeTopic: activeTopicRef.current,
+      extractedConcepts: extractKeyConcepts(messagesRef.current, 6),
+      longTermMemory: memoriesRef.current.slice(0, 20).map((m) => ({
+        category: m.category,
+        content: m.content,
+      })),
+      completedPomodoros: timerRef.current.completedPomodoros,
+      clientClock: getClientClockContext(),
+      messages: messagesRef.current
+        .filter((m) => !m.isNudge && !m.sendFailed)
+        .slice(-12)
+        .map((m) => ({
+          role: m.role,
+          text: m.text,
+        })),
+    };
+  }, []);
+
+  const commitLiveTurnMessages = useCallback(
+    (userTranscript: string, reply: string) => {
+      hasInteractedRef.current = true;
+      awaitingUserReplyRef.current = false;
+      nudgedForTurnRef.current = false;
+      lastUserActivityAtRef.current = Date.now();
+      setChatError(null);
+
+      const intent = parseNaturalStudyIntent(userTranscript);
+      let nextTopic = activeTopicRef.current;
+      if (intent.detectedTopic) {
+        nextTopic = intent.detectedTopic;
+        setActiveTopic(intent.detectedTopic);
+        activeTopicRef.current = intent.detectedTopic;
+      }
+      if (intent.personality) {
+        setPersonality(intent.personality);
+        personalityRef.current = intent.personality;
+      }
+      if (intent.energyLevel) {
+        setEnergyLevel(intent.energyLevel);
+        energyLevelRef.current = intent.energyLevel;
+      }
+
+      const userMsg: ChatMessage = {
+        id: makeId('msg'),
+        role: 'user',
+        text: userTranscript,
+        createdAtMs: Date.now(),
+      };
+      const assistantMsg: ChatMessage = {
+        id: makeId('msg'),
+        role: 'assistant',
+        text: reply,
+        createdAtMs: Date.now() + 1,
+      };
+      lastLiveAssistantMsgIdRef.current = assistantMsg.id;
+
+      setMessages((prev) => [...prev, userMsg, assistantMsg]);
+      markAssistantTurnPosted();
+
+      const clientExtracted = extractClientMemories(userMsg.text, nextTopic);
+      if (clientExtracted.length > 0) {
+        void mergeAndSaveMemories(clientExtracted);
+      }
+      void runBackgroundMemoryExtraction(userMsg.text, assistantMsg.text, nextTopic);
+
+      if (user && user.emailVerified) {
+        const sessId = activeSessionIdRef.current;
+        void (async () => {
+          try {
+            let createdOk = sessionCreatedRef.current;
+            if (!createdOk) {
+              createdOk = await createStudySession(
+                user.uid,
+                sessId,
+                deriveTitle(userMsg.text, [], nextTopic),
+                nextTopic
+              );
+              if (createdOk && activeSessionIdRef.current === sessId) {
+                sessionCreatedRef.current = true;
+                setSessionCreatedInCloud(true);
+              }
+            }
+            if (createdOk && activeSessionIdRef.current === sessId) {
+              await saveChatMessage(user.uid, sessId, userMsg);
+              await saveChatMessage(user.uid, sessId, assistantMsg);
+            }
+          } catch (cloudErr) {
+            console.warn('Cloud sync failed for Live Talk turn:', cloudErr);
+          }
+        })();
+      }
+    },
+    [
+      user,
+      markAssistantTurnPosted,
+      mergeAndSaveMemories,
       runBackgroundMemoryExtraction,
     ]
   );
@@ -1087,66 +1323,7 @@ function StudyBuddyApp() {
         };
       }
 
-      const intent = parseNaturalStudyIntent(userTranscript);
-      let nextTopic = activeTopicRef.current;
-      if (intent.detectedTopic) {
-        nextTopic = intent.detectedTopic;
-        setActiveTopic(intent.detectedTopic);
-        activeTopicRef.current = intent.detectedTopic;
-      }
-      if (intent.personality) {
-        setPersonality(intent.personality);
-        personalityRef.current = intent.personality;
-      }
-      if (intent.energyLevel) {
-        setEnergyLevel(intent.energyLevel);
-        energyLevelRef.current = intent.energyLevel;
-      }
-
-      const userMsg: ChatMessage = {
-        id: makeId('msg'),
-        role: 'user',
-        text: userTranscript,
-        createdAtMs: Date.now(),
-      };
-      const assistantMsg: ChatMessage = {
-        id: makeId('msg'),
-        role: 'assistant',
-        text: reply,
-        createdAtMs: Date.now() + 1,
-      };
-      lastLiveAssistantMsgIdRef.current = assistantMsg.id;
-
-      setMessages((prev) => [...prev, userMsg, assistantMsg]);
-      markAssistantTurnPosted();
-
-      const clientExtracted = extractClientMemories(userMsg.text, nextTopic);
-      if (clientExtracted.length > 0) {
-        void mergeAndSaveMemories(clientExtracted);
-      }
-      void runBackgroundMemoryExtraction(userMsg.text, assistantMsg.text, nextTopic);
-
-      if (user && user.emailVerified) {
-        const sessId = activeSessionIdRef.current;
-        void (async () => {
-          try {
-            if (!sessionCreatedRef.current) {
-              await createStudySession(
-                user.uid,
-                sessId,
-                deriveTitle(userMsg.text, [], nextTopic),
-                nextTopic
-              );
-              sessionCreatedRef.current = true;
-              setSessionCreatedInCloud(true);
-            }
-            await saveChatMessage(user.uid, sessId, userMsg);
-            await saveChatMessage(user.uid, sessId, assistantMsg);
-          } catch (cloudErr) {
-            console.warn('Cloud sync failed for Live Talk turn:', cloudErr);
-          }
-        })();
-      }
+      commitLiveTurnMessages(userTranscript, reply);
 
       return {
         isSilence: false,
@@ -1155,12 +1332,7 @@ function StudyBuddyApp() {
         detectedLangCode: data.detectedLangCode,
       };
     },
-    [
-      user,
-      markAssistantTurnPosted,
-      mergeAndSaveMemories,
-      runBackgroundMemoryExtraction,
-    ]
+    [commitLiveTurnMessages]
   );
 
   const handleSpeakLiveReply = useCallback(
@@ -1180,6 +1352,8 @@ function StudyBuddyApp() {
     endCall: endLiveTalk,
     clearError: clearLiveTalkError,
   } = useLiveTalk({
+    getLiveSessionContext,
+    onLiveTurnComplete: commitLiveTurnMessages,
     onProcessAudioTurn: handleProcessLiveAudioTurn,
     onSpeakReply: handleSpeakLiveReply,
     onStopAudio: stopSpeech,
@@ -1231,8 +1405,15 @@ function StudyBuddyApp() {
     stopSpeech();
     clearSpeechError();
     setChatError(null);
+    revokeMessageAttachmentUrls(messagesRef.current);
+    latestChatPayloadRef.current = null;
     setMessages([]);
-    setActiveSessionId(makeId('sess'));
+    setActiveTopic('');
+    activeTopicRef.current = '';
+    const nextSessionId = makeId('sess');
+    activeSessionIdRef.current = nextSessionId;
+    setActiveSessionId(nextSessionId);
+    sessionCreatedRef.current = false;
     setSessionCreatedInCloud(false);
     awaitingUserReplyRef.current = false;
     nudgedForTurnRef.current = false;
@@ -1249,11 +1430,18 @@ function StudyBuddyApp() {
       awaitingUserReplyRef.current = false;
       nudgedForTurnRef.current = false;
       const found = sessions.find((s) => s.id === sessionId);
-      setActiveSessionId(sessionId);
-      setSessionCreatedInCloud(true);
-      if (found) {
-        setActiveTopic(found.topic || '');
+      if (sessionId !== activeSessionIdRef.current) {
+        revokeMessageAttachmentUrls(messagesRef.current);
+        latestChatPayloadRef.current = null;
+        setMessages([]);
       }
+      activeSessionIdRef.current = sessionId;
+      setActiveSessionId(sessionId);
+      sessionCreatedRef.current = true;
+      setSessionCreatedInCloud(true);
+      const nextTopic = found?.topic || '';
+      setActiveTopic(nextTopic);
+      activeTopicRef.current = nextTopic;
     },
     [sessions, endLiveTalk, stopSpeech, clearSpeechError]
   );
@@ -1306,7 +1494,21 @@ function StudyBuddyApp() {
     if (!user) return;
     try {
       await user.reload();
-      setUser(auth.currentUser);
+      const reloaded = auth.currentUser;
+      setUser(reloaded);
+      setProfileVersion((v) => v + 1);
+      if (reloaded && reloaded.emailVerified) {
+        try {
+          const stats = await ensureUserProfile(
+            reloaded.uid,
+            reloaded.displayName || reloaded.email?.split('@')[0] || 'Student'
+          );
+          setTotalCloudPomodoros(stats.totalCompletedPomodoros);
+          setTotalFocusMinutes(stats.totalFocusMinutes);
+        } catch (profileErr) {
+          console.warn('Could not sync user profile:', profileErr);
+        }
+      }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Could not refresh verification status.');
     }
@@ -1374,10 +1576,13 @@ function StudyBuddyApp() {
     clearRecorderError();
     clearLiveTalkError();
     setChatError(null);
+    revokeMessageAttachmentUrls(messagesRef.current);
+    latestChatPayloadRef.current = null;
     await handleClearAppCache();
     handleClearAllMemories();
     setMessages([]);
     setActiveTopic('');
+    activeTopicRef.current = '';
     setActiveSessionId(makeId('sess'));
     setSessionCreatedInCloud(false);
     awaitingUserReplyRef.current = false;

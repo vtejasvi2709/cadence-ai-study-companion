@@ -14,6 +14,7 @@ export function useVoiceRecorder() {
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const transcriptRef = useRef<string>('');
+  const selectedMimeTypeRef = useRef<string>('');
 
   const cleanup = useCallback(() => {
     if (timerRef.current !== null) {
@@ -36,6 +37,7 @@ export function useVoiceRecorder() {
       recognitionRef.current = null;
     }
     mediaRecorderRef.current = null;
+    selectedMimeTypeRef.current = '';
   }, []);
 
   useEffect(() => {
@@ -57,18 +59,34 @@ export function useVoiceRecorder() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       streamRef.current = stream;
       chunksRef.current = [];
 
-      // Optional live caption preview in English; MediaRecorder captures all spoken languages
-      // (English, Telugu, Tamil, Hindi, Kannada, Malayalam) directly for Gemini without failing.
+      // Optional live caption preview on desktop browsers only; on mobile phones
+      // running SpeechRecognition alongside MediaRecorder steals microphone focus
+      // and can cause MediaRecorder to capture silent frames.
+      const isMobileDevice =
+        typeof navigator !== 'undefined' &&
+        /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const SpeechRecognitionClass =
-        (typeof window !== 'undefined' &&
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)) ||
-        null;
+        !isMobileDevice && typeof window !== 'undefined'
+          ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+          : null;
 
       if (SpeechRecognitionClass) {
         try {
@@ -96,9 +114,6 @@ export function useVoiceRecorder() {
             }
           };
 
-          // Gracefully swallow all browser SpeechRecognition errors (no-speech,
-          // language-not-supported, aborted, network, service-not-allowed) so
-          // MediaRecorder keeps recording mixed Telugu/Tamil/English with zero error popups.
           recognition.onerror = () => {
             try {
               recognition.onresult = null;
@@ -120,17 +135,23 @@ export function useVoiceRecorder() {
       }
 
       const canCheckMime = typeof MediaRecorder.isTypeSupported === 'function';
-      const mimeType =
+      const selectedMimeType =
         canCheckMime && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
           ? 'audio/webm;codecs=opus'
           : canCheckMime && MediaRecorder.isTypeSupported('audio/webm')
             ? 'audio/webm'
             : canCheckMime && MediaRecorder.isTypeSupported('audio/mp4')
               ? 'audio/mp4'
-              : '';
+              : canCheckMime && MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+                ? 'audio/ogg;codecs=opus'
+                : canCheckMime && MediaRecorder.isTypeSupported('audio/ogg')
+                  ? 'audio/ogg'
+                  : '';
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
+      selectedMimeTypeRef.current = selectedMimeType;
+
+      const recorder = selectedMimeType
+        ? new MediaRecorder(stream, { mimeType: selectedMimeType })
         : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
 
@@ -140,7 +161,9 @@ export function useVoiceRecorder() {
         }
       };
 
-      recorder.start(250);
+      // Start without timeslice so the browser writes a single intact audio container
+      // and flushes all ondataavailable chunks before onstop fires.
+      recorder.start();
       setIsRecording(true);
       setRecordingSeconds(0);
 
@@ -176,6 +199,7 @@ export function useVoiceRecorder() {
         if (finished) return;
         finished = true;
         window.clearTimeout(safetyTimer);
+        chunksRef.current = [];
         cleanup();
         setIsRecording(false);
         setRecordingSeconds(0);
@@ -184,20 +208,31 @@ export function useVoiceRecorder() {
 
       const safetyTimer = window.setTimeout(() => {
         finish(null);
-      }, 4000);
+      }, 8000);
 
       recorder.onerror = () => {
         finish(null);
       };
 
       recorder.onstop = () => {
-        const mimeType = (recorder.mimeType || 'audio/webm').split(';')[0];
-        const blob = new Blob(chunksRef.current, { type: mimeType });
+        const chunkMime = chunksRef.current.find((chunk) => Boolean(chunk.type))?.type || '';
+        const rawRecorderMime =
+          recorder.mimeType || chunkMime || selectedMimeTypeRef.current || 'audio/webm';
+        const blob = new Blob(chunksRef.current, { type: rawRecorderMime });
         if (blob.size === 0) {
           finish(null);
           return;
         }
-        const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+
+        const cleanMimeType =
+          (blob.type || rawRecorderMime).split(';')[0].trim().toLowerCase() || 'audio/webm';
+        const ext = cleanMimeType.includes('mp4')
+          ? 'm4a'
+          : cleanMimeType.includes('ogg')
+            ? 'ogg'
+            : cleanMimeType.includes('wav')
+              ? 'wav'
+              : 'webm';
         const fileName = `voice-question-${new Date().toLocaleTimeString([], {
           hour: '2-digit',
           minute: '2-digit',
@@ -209,7 +244,8 @@ export function useVoiceRecorder() {
         reader.onerror = () => finish(null);
         reader.onloadend = () => {
           const result = typeof reader.result === 'string' ? reader.result : '';
-          const base64Data = result.includes(',') ? result.split(',')[1] : result;
+          const commaIdx = result.indexOf(',');
+          const base64Data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
           if (!base64Data) {
             finish(null);
             return;
@@ -218,7 +254,7 @@ export function useVoiceRecorder() {
           finish({
             id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             name: fileName,
-            mimeType,
+            mimeType: cleanMimeType,
             size: blob.size,
             kind: 'audio',
             base64Data,
@@ -230,13 +266,6 @@ export function useVoiceRecorder() {
       };
 
       try {
-        if (recorder.state === 'recording') {
-          recorder.requestData();
-        }
-      } catch {
-        // Ignore requestData errors on browsers that disallow it before stop
-      }
-      try {
         recorder.stop();
       } catch {
         finish(null);
@@ -246,12 +275,22 @@ export function useVoiceRecorder() {
 
   const cancelRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
+    chunksRef.current = [];
     if (recorder && recorder.state !== 'inactive') {
-      recorder.onstop = null;
-      recorder.stop();
+      try {
+        recorder.ondataavailable = null;
+        recorder.onerror = null;
+        recorder.onstop = null;
+        recorder.stop();
+      } catch {
+        // Ignore recorder stop errors
+      }
     }
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
         recognitionRef.current.abort();
       } catch {
         // Ignore
