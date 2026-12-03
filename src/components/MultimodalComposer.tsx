@@ -2,10 +2,12 @@ import { memo, useRef, useState } from 'react';
 import {
   FileText,
   Headphones,
+  ListChecks,
   Loader2,
   Mic,
   Music,
   Paperclip,
+  PenTool,
   PhoneOff,
   Presentation,
   Send,
@@ -31,6 +33,8 @@ interface MultimodalComposerProps {
   liveTalkStatus: LiveTalkStatus;
   liveTalkTranscript: string;
   liveTalkError: string | null;
+  hasStudyContext?: boolean;
+  isSketchpadOpen?: boolean;
   onUserActivity?: () => void;
   onStartRecording: () => void;
   onStopAndAttachRecording: () => Promise<AttachmentItem | null>;
@@ -39,6 +43,8 @@ interface MultimodalComposerProps {
   onStartLiveTalk: () => void;
   onEndLiveTalk: () => void;
   onClearLiveTalkError: () => void;
+  onToggleSketchpad: () => void;
+  onTriggerQuiz: (promptText: string, attachments: AttachmentItem[]) => Promise<void>;
   onSend: (text: string, attachments: AttachmentItem[]) => Promise<void>;
 }
 
@@ -80,6 +86,8 @@ export const MultimodalComposer = memo(function MultimodalComposer({
   liveTalkStatus,
   liveTalkTranscript,
   liveTalkError,
+  hasStudyContext = false,
+  isSketchpadOpen = false,
   onUserActivity,
   onStartRecording,
   onStopAndAttachRecording,
@@ -88,12 +96,16 @@ export const MultimodalComposer = memo(function MultimodalComposer({
   onStartLiveTalk,
   onEndLiveTalk,
   onClearLiveTalkError,
+  onToggleSketchpad,
+  onTriggerQuiz,
   onSend,
 }: MultimodalComposerProps) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
+  const [quizTopicOpen, setQuizTopicOpen] = useState(false);
+  const [quizTopicInput, setQuizTopicInput] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stoppingVoiceRef = useRef(false);
 
@@ -186,8 +198,45 @@ export const MultimodalComposer = memo(function MultimodalComposer({
     const currentAttachments = [...attachments];
     setText('');
     setAttachments([]);
+    setQuizTopicOpen(false);
     setFileError(null);
     await onSend(trimmed, currentAttachments);
+  };
+
+  const handleQuizMeClick = async () => {
+    if (isSending || isExtracting) return;
+    onUserActivity?.();
+
+    const trimmed = text.trim();
+    const currentAttachments = [...attachments];
+
+    if (trimmed || currentAttachments.length > 0 || hasStudyContext) {
+      const prompt = trimmed
+        ? /\bquiz\b/i.test(trimmed)
+          ? trimmed
+          : `Quiz me with 5 multiple-choice questions on: ${trimmed}`
+        : currentAttachments.length > 0
+          ? 'Quiz me with 5 multiple-choice questions based on these attached study notes.'
+          : 'Quiz me with 5 multiple-choice questions based on what we have been studying.';
+      setText('');
+      setAttachments([]);
+      setQuizTopicOpen(false);
+      setFileError(null);
+      await onTriggerQuiz(prompt, currentAttachments);
+      return;
+    }
+
+    setQuizTopicOpen((open) => !open);
+  };
+
+  const handleSubmitQuizTopic = async (topicOverride?: string) => {
+    if (isSending || isExtracting) return;
+    const chosen = (topicOverride ?? quizTopicInput).trim();
+    if (!chosen) return;
+    setQuizTopicInput('');
+    setQuizTopicOpen(false);
+    setFileError(null);
+    await onTriggerQuiz(`Quiz me with 5 multiple-choice questions on ${chosen}.`, []);
   };
 
   const handleStopAndSendVoice = async () => {
@@ -233,6 +282,46 @@ export const MultimodalComposer = memo(function MultimodalComposer({
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        )}
+
+        {/* Quick Topic Prompt for Quiz Me when starting a fresh empty chat */}
+        {quizTopicOpen && !isLiveTalkActive && !isRecording && (
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 px-3 py-2 bg-sky-50/70 dark:bg-slate-800 border border-sky-200 dark:border-sky-800 rounded-xl">
+            <input
+              type="text"
+              value={quizTopicInput}
+              onChange={(e) => setQuizTopicInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSubmitQuizTopic();
+                } else if (e.key === 'Escape') {
+                  setQuizTopicOpen(false);
+                }
+              }}
+              placeholder="Enter any topic to quiz yourself on (e.g. Recursion, Cell Division)..."
+              autoFocus
+              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs sm:text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-sky-600"
+            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={!quizTopicInput.trim() || isSending}
+                onClick={() => void handleSubmitQuizTopic()}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-40 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                Start 5-Q Quiz
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuizTopicOpen(false)}
+                aria-label="Cancel quiz prompt"
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -378,7 +467,7 @@ export const MultimodalComposer = memo(function MultimodalComposer({
         ) : (
           <form
             onSubmit={handleSubmit}
-            className="flex items-end gap-1.5 sm:gap-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-1.5 sm:p-2 focus-within:bg-white dark:focus-within:bg-slate-800 focus-within:border-sky-600 dark:focus-within:border-sky-500 transition-colors min-w-0"
+            className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-2 focus-within:bg-white dark:focus-within:bg-slate-800 focus-within:border-sky-600 dark:focus-within:border-sky-500 transition-colors min-w-0 space-y-1.5"
           >
             <input
               ref={fileInputRef}
@@ -389,48 +478,6 @@ export const MultimodalComposer = memo(function MultimodalComposer({
               className="hidden"
             />
 
-            <button
-              type="button"
-              disabled={isExtracting}
-              onClick={() => fileInputRef.current?.click()}
-              title="Attach photo, PDF, Word, PowerPoint, text, or audio file"
-              aria-label="Attach photo, PDF, Word, PowerPoint, text, or audio file"
-              className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-50"
-            >
-              {isExtracting ? (
-                <Loader2 className="w-4 h-4 animate-spin text-sky-600 dark:text-sky-400" />
-              ) : (
-                <Paperclip className="w-4 h-4" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                onUserActivity?.();
-                onStartRecording();
-              }}
-              title="Record spoken question"
-              aria-label="Record spoken question"
-              className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 text-slate-500 dark:text-slate-400 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer"
-            >
-              <Mic className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                onUserActivity?.();
-                onStartLiveTalk();
-              }}
-              title="Start Live Talk (hands-free multilingual voice conversation)"
-              aria-label="Live Talk"
-              className="inline-flex items-center justify-center gap-1.5 w-9 h-9 sm:w-auto sm:h-10 sm:px-2.5 text-slate-500 dark:text-slate-400 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer"
-            >
-              <Headphones className="w-4 h-4" />
-              <span className="hidden sm:inline text-xs font-medium">Live Talk</span>
-            </button>
-
             <textarea
               rows={1}
               value={text}
@@ -440,17 +487,100 @@ export const MultimodalComposer = memo(function MultimodalComposer({
               }}
               onKeyDown={handleKeyDown}
               placeholder="Ask a study question, drop notes, PDFs, or audio..."
-              className="flex-1 min-w-0 resize-none bg-transparent py-2 px-1 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:outline-none max-h-36"
+              className="w-full min-w-0 resize-none bg-transparent py-1 px-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:outline-none max-h-36"
             />
 
-            <button
-              type="submit"
-              disabled={isSending || isExtracting || (!text.trim() && attachments.length === 0)}
-              aria-label="Send message"
-              className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 text-white bg-slate-900 dark:bg-indigo-600 rounded-lg hover:bg-slate-800 dark:hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0 cursor-pointer"
-            >
-              <Send className="w-4 h-4" />
-            </button>
+            <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-700/70 min-w-0">
+              <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+                <button
+                  type="button"
+                  disabled={isExtracting}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Attach photo, PDF, Word, PowerPoint, text, or audio file"
+                  aria-label="Attach photo, PDF, Word, PowerPoint, text, or audio file"
+                  className="inline-flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {isExtracting ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-600 dark:text-sky-400" />
+                  ) : (
+                    <Paperclip className="w-4 h-4" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUserActivity?.();
+                    onStartRecording();
+                  }}
+                  title="Record spoken question"
+                  aria-label="Record spoken question"
+                  className="inline-flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 text-slate-500 dark:text-slate-400 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer"
+                >
+                  <Mic className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUserActivity?.();
+                    onStartLiveTalk();
+                  }}
+                  title="Start Live Talk (hands-free multilingual voice conversation)"
+                  aria-label="Live Talk"
+                  className="inline-flex items-center justify-center gap-1.5 h-8 sm:h-9 px-2 sm:px-2.5 text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  <Headphones className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline text-xs font-medium">Live Talk</span>
+                </button>
+
+                <span
+                  aria-hidden="true"
+                  className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 shrink-0"
+                />
+
+                <button
+                  type="button"
+                  disabled={isSending || isExtracting}
+                  onClick={() => void handleQuizMeClick()}
+                  title="Generate a 5-question multiple-choice quiz on your topic or notes"
+                  aria-label="Quiz Me"
+                  className="inline-flex items-center justify-center gap-1.5 h-8 sm:h-9 px-2.5 text-slate-700 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700 rounded-lg transition-colors shrink-0 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ListChecks className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <span className="text-xs font-medium">Quiz Me</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUserActivity?.();
+                    onToggleSketchpad();
+                  }}
+                  aria-pressed={isSketchpadOpen}
+                  title="Open Concept Diagram & Sketchpad"
+                  aria-label="Draw / Diagram"
+                  className={`inline-flex items-center justify-center gap-1.5 h-8 sm:h-9 px-2.5 rounded-lg transition-colors shrink-0 cursor-pointer whitespace-nowrap ${
+                    isSketchpadOpen
+                      ? 'bg-sky-100 text-sky-900 dark:bg-sky-900/60 dark:text-sky-200'
+                      : 'text-slate-700 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <PenTool className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <span className="text-xs font-medium sm:hidden">Draw</span>
+                  <span className="hidden sm:inline text-xs font-medium">Draw / Diagram</span>
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSending || isExtracting || (!text.trim() && attachments.length === 0)}
+                aria-label="Send message"
+                className="inline-flex items-center justify-center w-9 h-9 text-white bg-slate-900 dark:bg-indigo-600 rounded-lg hover:bg-slate-800 dark:hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0 cursor-pointer"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </div>
           </form>
         )}
       </div>

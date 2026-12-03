@@ -56,6 +56,9 @@ const MemoryModal = lazy(() =>
 const ProfileModal = lazy(() =>
   import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal }))
 );
+const DiagramSketchpad = lazy(() =>
+  import('./components/DiagramSketchpad').then((m) => ({ default: m.DiagramSketchpad }))
+);
 import type {
   AttachmentItem,
   ChatMessage,
@@ -243,6 +246,7 @@ function StudyBuddyApp() {
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
+  const [sketchpadOpen, setSketchpadOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [, setProfileVersion] = useState(0);
 
@@ -380,8 +384,12 @@ function StudyBuddyApp() {
         }
 
         if (loadedChat && !hasInteractedRef.current && loadedChat.messages.length > 0) {
-          setActiveSessionId(loadedChat.sessionId || makeId('sess'));
-          setActiveTopic(loadedChat.topic || '');
+          const restoredSessionId = loadedChat.sessionId || makeId('sess');
+          const restoredTopic = loadedChat.topic || '';
+          activeSessionIdRef.current = restoredSessionId;
+          activeTopicRef.current = restoredTopic;
+          setActiveSessionId(restoredSessionId);
+          setActiveTopic(restoredTopic);
           setMessages(loadedChat.messages);
           const lastMsg = loadedChat.messages[loadedChat.messages.length - 1];
           if (lastMsg?.role === 'assistant' && !lastMsg.isNudge) {
@@ -599,7 +607,11 @@ function StudyBuddyApp() {
                 }
               }
               if (createdOk && activeSessionIdRef.current === sessId) {
-                await saveChatMessage(user.uid, sessId, checkInMsg);
+                const sessionFallback = {
+                  title: deriveTitle('', [], activeTopicRef.current),
+                  topic: activeTopicRef.current,
+                };
+                await saveChatMessage(user.uid, sessId, checkInMsg, sessionFallback);
                 await updateStudySessionMeta(user.uid, sessId, {
                   completedPomodoros: newCompletedCount,
                 });
@@ -697,6 +709,7 @@ function StudyBuddyApp() {
 
       if (nextUser && nextUser.emailVerified) {
         try {
+          await nextUser.getIdToken();
           const stats = await ensureUserProfile(
             nextUser.uid,
             nextUser.displayName || nextUser.email?.split('@')[0] || 'Student'
@@ -719,9 +732,15 @@ function StudyBuddyApp() {
       return;
     }
 
-    const unsub = subscribeUserSessions(userUid, (loadedSessions) => {
-      setSessions(loadedSessions);
-    });
+    const unsub = subscribeUserSessions(
+      userUid,
+      (loadedSessions) => {
+        setSessions(loadedSessions);
+      },
+      (err) => {
+        setChatError(formatUserFacingError(err, 'Could not load your saved study sessions.'));
+      }
+    );
     return () => unsub();
   }, [authReady, userUid, isCloudSynced]);
 
@@ -731,32 +750,42 @@ function StudyBuddyApp() {
       return;
     }
 
-    const unsub = subscribeSessionMessages(userUid, activeSessionId, (loadedMessages) => {
-      setMessages((prev) => {
-        const localAttachmentsById = new Map<string, AttachmentItem[]>();
-        const localGeneratedImagesById = new Map<string, ChatMessage['generatedImage']>();
-        prev.forEach((m) => {
-          if (m.attachments && m.attachments.length > 0) {
-            localAttachmentsById.set(m.id, m.attachments);
+    const unsub = subscribeSessionMessages(
+      userUid,
+      activeSessionId,
+      (loadedMessages) => {
+        setMessages((prev) => {
+          const localAttachmentsById = new Map<string, AttachmentItem[]>();
+          const localGeneratedImagesById = new Map<string, ChatMessage['generatedImage']>();
+          prev.forEach((m) => {
+            if (m.attachments && m.attachments.length > 0) {
+              localAttachmentsById.set(m.id, m.attachments);
+            }
+            if (m.generatedImage) {
+              localGeneratedImagesById.set(m.id, m.generatedImage);
+            }
+          });
+          const merged: ChatMessage[] = loadedMessages.map((m) => ({
+            ...m,
+            attachments: localAttachmentsById.get(m.id),
+            generatedImage: localGeneratedImagesById.get(m.id),
+          }));
+          const loadedIds = new Set(merged.map((m) => m.id));
+          for (const item of prev) {
+            if (!loadedIds.has(item.id)) {
+              merged.push(item);
+            }
           }
-          if (m.generatedImage) {
-            localGeneratedImagesById.set(m.id, m.generatedImage);
-          }
+          return merged.sort((a, b) => a.createdAtMs - b.createdAtMs);
         });
-        const merged: ChatMessage[] = loadedMessages.map((m) => ({
-          ...m,
-          attachments: localAttachmentsById.get(m.id),
-          generatedImage: localGeneratedImagesById.get(m.id),
-        }));
-        const loadedIds = new Set(merged.map((m) => m.id));
-        for (const item of prev) {
-          if (!loadedIds.has(item.id)) {
-            merged.push(item);
-          }
+      },
+      (err) => {
+        if (deletingSessionIdsRef.current.has(activeSessionId)) {
+          return;
         }
-        return merged.sort((a, b) => a.createdAtMs - b.createdAtMs);
-      });
-    });
+        setChatError(formatUserFacingError(err, 'Could not sync session messages.'));
+      }
+    );
 
     return () => unsub();
   }, [authReady, userUid, isCloudSynced, activeSessionId, sessionCreatedInCloud]);
@@ -788,7 +817,12 @@ function StudyBuddyApp() {
   );
 
   const sendStudyTurn = useCallback(
-    async (text: string, attachments: AttachmentItem[], retryMessageId?: string) => {
+    async (
+      text: string,
+      attachments: AttachmentItem[],
+      retryMessageId?: string,
+      options?: { forceQuiz?: boolean; skipImageGeneration?: boolean }
+    ) => {
       stopSpeech();
       clearSpeechError();
       setChatError(null);
@@ -902,9 +936,11 @@ function StudyBuddyApp() {
       const hasNonImageDocOrAudio = Boolean(
         targetMsg.attachments?.some((a) => a.kind !== 'image')
       );
-      const imageIntent = hasNonImageDocOrAudio
-        ? { isImageRequest: false, mode: 'generate' as const }
-        : detectImageGenerationIntent(targetMsg.text, Boolean(editableImage));
+      const shouldRequestQuiz = Boolean(options?.forceQuiz || intent.requestQuiz);
+      const imageIntent =
+        hasNonImageDocOrAudio || shouldRequestQuiz || options?.skipImageGeneration
+          ? { isImageRequest: false, mode: 'generate' as const }
+          : detectImageGenerationIntent(targetMsg.text, Boolean(editableImage));
 
       setIsGeneratingVisual(imageIntent.isImageRequest);
 
@@ -1043,7 +1079,8 @@ function StudyBuddyApp() {
                   content: m.content,
                 })),
                 completedPomodoros: timerRef.current.completedPomodoros,
-                isBreakCheckIn: Boolean(intent.requestQuiz),
+                isBreakCheckIn: false,
+                isQuizRequest: shouldRequestQuiz,
                 clientClock: getClientClockContext(),
               }),
             });
@@ -1088,13 +1125,17 @@ function StudyBuddyApp() {
 
         if (user && user.emailVerified) {
           try {
+            const sessionFallback = {
+              title: deriveTitle(targetMsg.text, targetMsg.attachments || [], nextTopic),
+              topic: nextTopic,
+            };
             let createdOk = sessionCreatedRef.current;
             if (!createdOk) {
               createdOk = await createStudySession(
                 user.uid,
                 sessId,
-                deriveTitle(targetMsg.text, targetMsg.attachments || [], nextTopic),
-                nextTopic
+                sessionFallback.title,
+                sessionFallback.topic
               );
               if (createdOk && activeSessionIdRef.current === sessId) {
                 sessionCreatedRef.current = true;
@@ -1102,8 +1143,8 @@ function StudyBuddyApp() {
               }
             }
             if (createdOk && activeSessionIdRef.current === sessId) {
-              await saveChatMessage(user.uid, sessId, targetMsg);
-              await saveChatMessage(user.uid, sessId, assistantMsg);
+              await saveChatMessage(user.uid, sessId, targetMsg, sessionFallback);
+              await saveChatMessage(user.uid, sessId, assistantMsg, sessionFallback);
             }
           } catch (cloudErr) {
             console.warn('Cloud sync failed for study turn:', cloudErr);
@@ -1214,13 +1255,17 @@ function StudyBuddyApp() {
         const sessId = activeSessionIdRef.current;
         void (async () => {
           try {
+            const sessionFallback = {
+              title: deriveTitle(userMsg.text, [], nextTopic),
+              topic: nextTopic,
+            };
             let createdOk = sessionCreatedRef.current;
             if (!createdOk) {
               createdOk = await createStudySession(
                 user.uid,
                 sessId,
-                deriveTitle(userMsg.text, [], nextTopic),
-                nextTopic
+                sessionFallback.title,
+                sessionFallback.topic
               );
               if (createdOk && activeSessionIdRef.current === sessId) {
                 sessionCreatedRef.current = true;
@@ -1228,8 +1273,8 @@ function StudyBuddyApp() {
               }
             }
             if (createdOk && activeSessionIdRef.current === sessId) {
-              await saveChatMessage(user.uid, sessId, userMsg);
-              await saveChatMessage(user.uid, sessId, assistantMsg);
+              await saveChatMessage(user.uid, sessId, userMsg, sessionFallback);
+              await saveChatMessage(user.uid, sessId, assistantMsg, sessionFallback);
             }
           } catch (cloudErr) {
             console.warn('Cloud sync failed for Live Talk turn:', cloudErr);
@@ -1387,6 +1432,13 @@ function StudyBuddyApp() {
   const handleResendMessage = useCallback(
     (msg: ChatMessage) => {
       if (isSending) return;
+      if (
+        msg.attachmentLabels &&
+        msg.attachmentLabels.length > 0 &&
+        (!msg.attachments || msg.attachments.length === 0)
+      ) {
+        return;
+      }
       void sendStudyTurn(msg.text, msg.attachments || []);
     },
     [isSending, sendStudyTurn]
@@ -1451,12 +1503,21 @@ function StudyBuddyApp() {
       if (!user || !user.emailVerified) return;
       if (deletingSessionIdsRef.current.has(sessionId)) return;
       deletingSessionIdsRef.current.add(sessionId);
+      const isDeletingActive = sessionId === activeSessionIdRef.current;
+      if (isDeletingActive) {
+        sessionCreatedRef.current = false;
+        setSessionCreatedInCloud(false);
+      }
       try {
         await deleteStudySession(user.uid, sessionId);
-        if (sessionId === activeSessionId) {
+        if (isDeletingActive || sessionId === activeSessionId) {
           handleClearOrNewSession();
         }
       } catch (err) {
+        if (isDeletingActive && activeSessionIdRef.current === sessionId) {
+          sessionCreatedRef.current = true;
+          setSessionCreatedInCloud(true);
+        }
         setChatError(
           formatUserFacingError(err, 'Unable to delete study session.')
         );
@@ -1499,6 +1560,7 @@ function StudyBuddyApp() {
       setProfileVersion((v) => v + 1);
       if (reloaded && reloaded.emailVerified) {
         try {
+          await reloaded.getIdToken(true);
           const stats = await ensureUserProfile(
             reloaded.uid,
             reloaded.displayName || reloaded.email?.split('@')[0] || 'Student'
@@ -1583,7 +1645,10 @@ function StudyBuddyApp() {
     setMessages([]);
     setActiveTopic('');
     activeTopicRef.current = '';
-    setActiveSessionId(makeId('sess'));
+    const nextSessionId = makeId('sess');
+    activeSessionIdRef.current = nextSessionId;
+    setActiveSessionId(nextSessionId);
+    sessionCreatedRef.current = false;
     setSessionCreatedInCloud(false);
     awaitingUserReplyRef.current = false;
     nudgedForTurnRef.current = false;
@@ -1626,6 +1691,22 @@ function StudyBuddyApp() {
   const handleCloseAuth = useCallback(() => setAuthModalOpen(false), []);
   const handleToggleMobilePanel = useCallback(() => setMobilePanelOpen((o) => !o), []);
   const handleCloseMobilePanel = useCallback(() => setMobilePanelOpen(false), []);
+  const handleToggleSketchpad = useCallback(() => setSketchpadOpen((o) => !o), []);
+  const handleCloseSketchpad = useCallback(() => setSketchpadOpen(false), []);
+  const handleTriggerQuiz = useCallback(
+    async (promptText: string, attachments: AttachmentItem[]) => {
+      await sendStudyTurn(promptText, attachments, undefined, { forceQuiz: true });
+    },
+    [sendStudyTurn]
+  );
+  const handleSubmitDiagram = useCallback(
+    async (promptText: string, attachment: AttachmentItem) => {
+      await sendStudyTurn(promptText, [attachment], undefined, {
+        skipImageGeneration: true,
+      });
+    },
+    [sendStudyTurn]
+  );
   const handleQuickPrompt = useCallback(
     (prompt: string) => {
       void handleSendMessage(prompt, []);
@@ -1742,6 +1823,8 @@ function StudyBuddyApp() {
             liveTalkStatus={liveTalkStatus}
             liveTalkTranscript={liveTalkTranscript}
             liveTalkError={liveTalkError}
+            hasStudyContext={messages.length > 0 || activeTopic.trim().length > 0}
+            isSketchpadOpen={sketchpadOpen}
             onUserActivity={handleUserActivity}
             onStartRecording={startRecording}
             onStopAndAttachRecording={stopRecording}
@@ -1750,12 +1833,23 @@ function StudyBuddyApp() {
             onStartLiveTalk={handleStartLiveTalk}
             onEndLiveTalk={endLiveTalk}
             onClearLiveTalkError={clearLiveTalkError}
+            onToggleSketchpad={handleToggleSketchpad}
+            onTriggerQuiz={handleTriggerQuiz}
             onSend={handleSendMessage}
           />
         </main>
       </div>
 
       <Suspense fallback={null}>
+        {sketchpadOpen && (
+          <DiagramSketchpad
+            isOpen={sketchpadOpen}
+            isSending={isSending}
+            onClose={handleCloseSketchpad}
+            onSubmitDiagram={handleSubmitDiagram}
+          />
+        )}
+
         {authModalOpen && <AuthModal isOpen={authModalOpen} onClose={handleCloseAuth} />}
 
         {memoryModalOpen && (

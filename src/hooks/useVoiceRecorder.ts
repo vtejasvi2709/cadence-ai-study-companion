@@ -45,6 +45,9 @@ export function useVoiceRecorder() {
   }, [cleanup]);
 
   const startRecording = useCallback(async () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      return;
+    }
     setError(null);
     setLiveTranscript('');
     transcriptRef.current = '';
@@ -220,6 +223,7 @@ export function useVoiceRecorder() {
           recorder.mimeType || chunkMime || selectedMimeTypeRef.current || 'audio/webm';
         const blob = new Blob(chunksRef.current, { type: rawRecorderMime });
         if (blob.size === 0) {
+          setError('No audio was captured. Please hold and speak for a moment before sending.');
           finish(null);
           return;
         }

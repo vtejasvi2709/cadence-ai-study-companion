@@ -79,6 +79,9 @@ service cloud.firestore {
         && q.options is list && q.options.size() >= 2 && q.options.size() <= 5
         && q.options[0] is string && q.options[0].size() <= 500
         && q.options[1] is string && q.options[1].size() <= 500
+        && (q.options.size() < 3 || (q.options[2] is string && q.options[2].size() <= 500))
+        && (q.options.size() < 4 || (q.options[3] is string && q.options[3].size() <= 500))
+        && (q.options.size() < 5 || (q.options[4] is string && q.options[4].size() <= 500))
         && q.correctIndex is int && q.correctIndex >= 0 && q.correctIndex < q.options.size()
         && q.explanation is string && q.explanation.size() <= 1500;
     }
@@ -90,15 +93,25 @@ service cloud.firestore {
         && quiz.intro is string && quiz.intro.size() <= 1000
         && quiz.questions is list
         && quiz.questions.size() >= 1
-        && quiz.questions.size() <= 2
+        && quiz.questions.size() <= 5
         && isValidQuizQuestion(quiz.questions[0])
-        && (quiz.questions.size() == 1 || isValidQuizQuestion(quiz.questions[1]));
+        && (quiz.questions.size() < 2 || isValidQuizQuestion(quiz.questions[1]))
+        && (quiz.questions.size() < 3 || isValidQuizQuestion(quiz.questions[2]))
+        && (quiz.questions.size() < 4 || isValidQuizQuestion(quiz.questions[3]))
+        && (quiz.questions.size() < 5 || isValidQuizQuestion(quiz.questions[4]));
     }
 
     function isValidAttachmentLabels(labels) {
       return labels is list
         && labels.size() <= 8
-        && (labels.size() == 0 || (labels[0] is string && labels[0].size() <= 160));
+        && (labels.size() < 1 || (labels[0] is string && labels[0].size() <= 160))
+        && (labels.size() < 2 || (labels[1] is string && labels[1].size() <= 160))
+        && (labels.size() < 3 || (labels[2] is string && labels[2].size() <= 160))
+        && (labels.size() < 4 || (labels[3] is string && labels[3].size() <= 160))
+        && (labels.size() < 5 || (labels[4] is string && labels[4].size() <= 160))
+        && (labels.size() < 6 || (labels[5] is string && labels[5].size() <= 160))
+        && (labels.size() < 7 || (labels[6] is string && labels[6].size() <= 160))
+        && (labels.size() < 8 || (labels[7] is string && labels[7].size() <= 160));
     }
 
     function isValidChatMessage(data, userId, sessionId, messageId) {

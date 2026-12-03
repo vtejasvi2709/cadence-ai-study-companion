@@ -60,6 +60,7 @@ interface ChatRequestBody {
   longTermMemory?: MemoryItemPayload[];
   completedPomodoros?: number;
   isBreakCheckIn?: boolean;
+  isQuizRequest?: boolean;
   breakType?: 'shortBreak' | 'longBreak';
   clientClock?: ClientClockPayload;
 }
@@ -157,7 +158,8 @@ function buildSystemInstruction(
   completedPomodoros: number,
   isBreakCheckIn: boolean,
   longTermMemory?: MemoryItemPayload[],
-  clientClock?: ClientClockPayload
+  clientClock?: ClientClockPayload,
+  isQuizRequest = false
 ): string {
   const topicLine = activeTopic.trim()
     ? `Current study topic: "${activeTopic.trim()}".`
@@ -181,8 +183,8 @@ function buildSystemInstruction(
   const mermaidGuidance = [
     'VISUAL EXPLANATIONS & DIAGRAMMING:',
     '- Cadence can generate and edit illustrations, diagrams, schematics, and vector graphics directly—never tell the student you cannot draw or generate pictures.',
-    '- Whenever explaining workflows, system architectures, step-by-step processes, cause-and-effect chains, decision trees, or concept relationships in regular text chat, include a clean ```mermaid fenced code block (e.g. flowchart TD or flowchart LR).',
-    '- Use simple node IDs and quoted labels like A["Start"] --> B["Next Step"] so every diagram parses cleanly without syntax errors. Keep flowcharts focused (around 4–10 nodes).',
+    '- Whenever explaining algorithms, system architectures, data structures, step-by-step workflows, cause-and-effect chains, decision trees, state transitions, or concept relationships in regular text chat, include a clean ```mermaid fenced code block (such as flowchart TD, flowchart LR, sequenceDiagram, stateDiagram-v2, or classDiagram).',
+    '- Use simple alphanumeric node IDs and double-quoted labels like A["Start"] --> B["Next Step"] so every diagram parses cleanly without syntax errors. Keep flowcharts focused (around 4–10 nodes).',
   ].join('\n');
 
   const languageDirective = [
@@ -211,6 +213,27 @@ function buildSystemInstruction(
       '1. Chat warmly and briefly—congratulate them on finishing the block and ask how it felt.',
       '2. Create a friendly 2-question mini-quiz grounded in what they actually studied (or practical active recall on their topic if they have not shared material yet).',
       '   - Each question must have 4 concise options, one correct index (0-3), and a brief conversational explanation.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  if (isQuizRequest) {
+    return [
+      'You are Cadence, a warm, insightful AI Study Companion.',
+      clockBlock,
+      languageDirective,
+      personalityBlock,
+      energyBlock,
+      memoryBlock,
+      topicLine,
+      conceptsLine,
+      'Your task for Interactive Quiz Mode:',
+      '1. Write a short, encouraging 1-2 sentence conversational message introducing the quiz.',
+      '2. Generate an accurate, well-calibrated 5-question multiple-choice quiz grounded in the student’s specific request, uploaded notes/documents/images/audio, and conversation context.',
+      '   - Exactly 5 questions.',
+      '   - Each question must have exactly 4 distinct, concise options, a valid correctIndex (0-3), and a clear 1-2 sentence explanation of why the correct choice works.',
+      '   - Vary question depth across recall, conceptual understanding, and applied reasoning.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -347,6 +370,7 @@ function isTransientError(err: unknown): boolean {
 
 const modelQuotaCooldownUntil = new Map<string, number>();
 const MODEL_QUOTA_COOLDOWN_MS = 300_000;
+const MODEL_TRANSIENT_COOLDOWN_MS = 60_000;
 const DAILY_QUOTA_COOLDOWN_MS = 600_000;
 
 async function generateWithModelFallback<T>(
@@ -363,16 +387,18 @@ async function generateWithModelFallback<T>(
   if (fallbackAvailable) {
     attemptModels.push({
       model: FALLBACK_MODEL_NAME,
-      delayMs: primaryAvailable ? 250 : 0,
+      delayMs: primaryAvailable ? 200 : 0,
     });
-    attemptModels.push({
-      model: FALLBACK_MODEL_NAME,
-      delayMs: 700,
-    });
+    if (!primaryAvailable) {
+      attemptModels.push({
+        model: FALLBACK_MODEL_NAME,
+        delayMs: 500,
+      });
+    }
   } else if (!primaryAvailable) {
     // Both cooled down: allow one fresh probe on primary then fallback
     attemptModels.push({ model: MODEL_NAME, delayMs: 0 });
-    attemptModels.push({ model: FALLBACK_MODEL_NAME, delayMs: 350 });
+    attemptModels.push({ model: FALLBACK_MODEL_NAME, delayMs: 250 });
   }
 
   let lastErr: unknown;
@@ -391,6 +417,7 @@ async function generateWithModelFallback<T>(
       const errMsg = err instanceof Error ? err.message : String(err);
       const isQuota = isQuotaExhaustedError(err);
       const isTimedOut = isTimeoutError(err);
+      const isTransient = isTransientError(err);
       const hasNextAttempt = i + 1 < attemptModels.length;
 
       if (isQuota) {
@@ -398,9 +425,11 @@ async function generateWithModelFallback<T>(
           ? DAILY_QUOTA_COOLDOWN_MS
           : MODEL_QUOTA_COOLDOWN_MS;
         modelQuotaCooldownUntil.set(attempt.model, Date.now() + cooldownMs);
+      } else if (isTimedOut || errStatus === 503 || errStatus === 502 || errMsg.includes('UNAVAILABLE')) {
+        modelQuotaCooldownUntil.set(attempt.model, Date.now() + MODEL_TRANSIENT_COOLDOWN_MS);
       }
 
-      if (hasNextAttempt && (isQuota || isTransientError(err))) {
+      if (hasNextAttempt && (isQuota || isTransient)) {
         console.info(
           `[Gemini failover] model=${attempt.model} status=${String(errStatus ?? 'unknown')} -> trying next fallback`
         );
@@ -416,7 +445,7 @@ async function generateWithModelFallback<T>(
         }
         continue;
       }
-      if (!isTransientError(err)) {
+      if (!isTransient) {
         throw err;
       }
     }
@@ -893,6 +922,7 @@ async function startServer() {
       const completedPomodoros =
         typeof body.completedPomodoros === 'number' ? body.completedPomodoros : 0;
       const isBreakCheckIn = Boolean(body.isBreakCheckIn);
+      const isQuizRequest = Boolean(body.isQuizRequest) && !isBreakCheckIn;
 
       const systemInstruction = buildSystemInstruction(
         mode,
@@ -903,7 +933,8 @@ async function startServer() {
         completedPomodoros,
         isBreakCheckIn,
         longTermMemory,
-        body.clientClock
+        body.clientClock,
+        isQuizRequest
       );
 
       const rawContents: Array<{
@@ -1011,15 +1042,29 @@ async function startServer() {
         });
       }
 
-      if (isBreakCheckIn) {
-        const checkInPrompt =
-          'My Pomodoro focus timer just ended and my break has started. Please send a brief, warm conversational check-in asking how the study session went and give me a 2-question mini-quiz based on what we studied.';
-        if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
-          contents[contents.length - 1].parts.push({ text: `\n\n${checkInPrompt}` });
-        } else {
+      if (isBreakCheckIn || isQuizRequest) {
+        const questionCount = isQuizRequest ? 5 : 2;
+        const quizPrompt = isBreakCheckIn
+          ? 'My Pomodoro focus timer just ended and my break has started. Please send a brief, warm conversational check-in asking how the study session went and give me a 2-question mini-quiz based on what we studied.'
+          : 'Please generate a 5-question multiple-choice quiz based on our topic, conversation, or attached notes.';
+
+        if (isBreakCheckIn) {
+          if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+            contents[contents.length - 1].parts.push({ text: `\n\n${quizPrompt}` });
+          } else {
+            contents.push({
+              role: 'user',
+              parts: [{ text: quizPrompt }],
+            });
+          }
+        } else if (contents.length === 0 || contents[contents.length - 1].role !== 'user') {
           contents.push({
             role: 'user',
-            parts: [{ text: checkInPrompt }],
+            parts: [{ text: quizPrompt }],
+          });
+        } else {
+          contents[contents.length - 1].parts.push({
+            text: '\n\n[Generate a 5-question multiple-choice quiz as structured JSON matching the schema, grounded in my topic, conversation, and any attached files/notes.]',
           });
         }
 
@@ -1055,28 +1100,39 @@ async function startServer() {
                       properties: {
                         message: {
                           type: Type.STRING,
-                          description:
-                            'Warm conversational Markdown check-in message congratulating the student and asking how the focus block went.',
+                          description: isQuizRequest
+                            ? 'Brief 1-2 sentence encouraging message introducing the 5-question multiple-choice quiz.'
+                            : 'Warm conversational Markdown check-in message congratulating the student and asking how the focus block went.',
                         },
                         quiz: {
                           type: Type.OBJECT,
                           properties: {
                             intro: {
                               type: Type.STRING,
-                              description: 'Brief 1-sentence intro to the 2-question mini-quiz.',
+                              description: isQuizRequest
+                                ? 'Short 1-line quiz topic summary or title.'
+                                : 'Brief 1-sentence intro to the 2-question mini-quiz.',
                             },
                             questions: {
                               type: Type.ARRAY,
+                              description: `Exactly ${questionCount} multiple-choice questions.`,
                               items: {
                                 type: Type.OBJECT,
                                 properties: {
                                   question: { type: Type.STRING },
                                   options: {
                                     type: Type.ARRAY,
+                                    description: 'Exactly 4 concise answer choices.',
                                     items: { type: Type.STRING },
                                   },
-                                  correctIndex: { type: Type.INTEGER },
-                                  explanation: { type: Type.STRING },
+                                  correctIndex: {
+                                    type: Type.INTEGER,
+                                    description: 'Zero-based index (0 to 3) of the correct option.',
+                                  },
+                                  explanation: {
+                                    type: Type.STRING,
+                                    description: 'Brief 1-2 sentence explanation of why the correct option is right.',
+                                  },
                                 },
                                 required: ['question', 'options', 'correctIndex', 'explanation'],
                               },
@@ -1089,8 +1145,8 @@ async function startServer() {
                     },
                   },
                 }),
-              28000,
-              `Break check-in (${model})`
+              isQuizRequest ? 22000 : 20000,
+              `${isQuizRequest ? 'Interactive quiz' : 'Break check-in'} (${model})`
             )
           );
 
@@ -1099,8 +1155,9 @@ async function startServer() {
             parsed = JSON.parse(rawJson);
           } catch {
             parsed = {
-              message:
-                'Nice work finishing your focus block! How did the study session feel? Take a breather during your break.',
+              message: isQuizRequest
+                ? 'I tried preparing that quiz, but hit a formatting hiccup—let’s try once more!'
+                : 'Nice work finishing your focus block! How did the study session feel? Take a breather during your break.',
             };
           }
         } catch (checkInErr: unknown) {
@@ -1108,12 +1165,32 @@ async function startServer() {
             (isTransientError(checkInErr) || isQuotaExhaustedError(checkInErr)) &&
             process.env.GEMINI_API_KEY
           ) {
-            const liveCheckIn = await chatViaLiveApiFallback(
+            const liveFallbackInstruction = isQuizRequest
+              ? `${systemInstruction}\n\nIMPORTANT OUTPUT FORMAT: Return ONLY raw JSON (no markdown fences) matching {"message":"<short encouraging intro>","quiz":{"intro":"<topic summary>","questions":[{"question":"...","options":["A","B","C","D"],"correctIndex":0,"explanation":"..."}]}} with exactly 5 multiple-choice questions.`
+              : systemInstruction;
+            const liveReply = await chatViaLiveApiFallback(
               process.env.GEMINI_API_KEY,
-              systemInstruction,
+              liveFallbackInstruction,
               contents
             );
-            parsed = { message: liveCheckIn };
+            const cleanedJson = liveReply
+              .replace(/^```(?:json)?\s*/i, '')
+              .replace(/```$/i, '')
+              .trim();
+            try {
+              parsed = JSON.parse(cleanedJson) as typeof parsed;
+            } catch {
+              const jsonMatch = cleanedJson.match(/\{[\s\S]*\}/);
+              if (jsonMatch) {
+                try {
+                  parsed = JSON.parse(jsonMatch[0]) as typeof parsed;
+                } catch {
+                  parsed = { message: liveReply };
+                }
+              } else {
+                parsed = { message: liveReply };
+              }
+            }
           } else {
             throw checkInErr;
           }
@@ -1124,27 +1201,37 @@ async function startServer() {
           Array.isArray(parsed.quiz.questions) &&
           parsed.quiz.questions.length > 0
             ? {
-                intro: parsed.quiz.intro || 'Quick 2-question review from your session:',
-                questions: parsed.quiz.questions.slice(0, 2).map((q) => ({
-                  question: String(q.question || ''),
-                  options: Array.isArray(q.options)
-                    ? q.options.slice(0, 4).map(String)
-                    : ['Option A', 'Option B'],
-                  correctIndex:
-                    typeof q.correctIndex === 'number' &&
-                    q.correctIndex >= 0 &&
-                    q.correctIndex < (q.options?.length || 2)
-                      ? q.correctIndex
-                      : 0,
-                  explanation: String(q.explanation || ''),
-                })),
+                intro:
+                  parsed.quiz.intro ||
+                  (isQuizRequest
+                    ? '5-question practice quiz based on your study focus:'
+                    : 'Quick 2-question review from your session:'),
+                questions: parsed.quiz.questions.slice(0, questionCount).map((q) => {
+                  const normalizedOptions = Array.isArray(q.options)
+                    ? q.options.slice(0, 4).map((opt) => String(opt).trim() || 'Option')
+                    : ['Option A', 'Option B', 'Option C', 'Option D'];
+                  while (normalizedOptions.length < 2) {
+                    normalizedOptions.push(`Option ${normalizedOptions.length + 1}`);
+                  }
+                  const rawCorrect = typeof q.correctIndex === 'number' ? Math.floor(q.correctIndex) : 0;
+                  const safeCorrect =
+                    rawCorrect >= 0 && rawCorrect < normalizedOptions.length ? rawCorrect : 0;
+                  return {
+                    question: String(q.question || 'Review question'),
+                    options: normalizedOptions,
+                    correctIndex: safeCorrect,
+                    explanation: String(q.explanation || ''),
+                  };
+                }),
               }
             : undefined;
 
         res.json({
           text:
             parsed.message ||
-            'Great job completing your focus block! How did your study session feel?',
+            (isQuizRequest
+              ? 'Here is a 5-question multiple-choice quiz to test your understanding:'
+              : 'Great job completing your focus block! How did your study session feel?'),
           quiz: cleanQuiz,
         });
         return;
@@ -1171,7 +1258,7 @@ async function startServer() {
                     : {}),
                 },
               }),
-            24000,
+            18000,
             `Chat generation (${model})`
           )
         );
@@ -1358,7 +1445,9 @@ async function startServer() {
                 config: {
                   systemInstruction: liveVoiceInstruction,
                   abortSignal,
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  ...(model === MODEL_NAME
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
                   responseMimeType: 'application/json',
                   responseSchema: {
                     type: Type.OBJECT,
@@ -1372,7 +1461,7 @@ async function startServer() {
                   },
                 },
               }),
-            22000,
+            16000,
             `Live turn (${model})`
           )
         );
@@ -1421,7 +1510,7 @@ async function startServer() {
                   abortSignal,
                 },
               }),
-            15000,
+            12000,
             'Live turn transcription fallback'
           );
           const txText = (txResp.text ?? '').trim();
@@ -1717,6 +1806,9 @@ async function startServer() {
             break;
           } catch (err: unknown) {
             lastErr = err;
+            if (isQuotaExhaustedError(err) || isTimeoutError(err)) {
+              continue;
+            }
             if (isTransientError(err)) {
               await new Promise((r) => setTimeout(r, 500));
               try {
@@ -1728,7 +1820,7 @@ async function startServer() {
                   throw retryErr;
                 }
               }
-            } else if (!isQuotaExhaustedError(err)) {
+            } else {
               throw err;
             }
           }
@@ -1877,25 +1969,44 @@ async function startServer() {
         ]
       : [{ role: 'user' as const, parts: [{ text: textPayload }] }];
 
-    const response = await generateWithModelFallback((model) =>
-      withAbortableTimeout(
-        (abortSignal) =>
-          ai.models.generateContent({
-            model,
-            contents,
-            config: {
-              systemInstruction: svgSystemInstruction,
-              abortSignal,
-              ...(model === MODEL_NAME
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-            },
-          }),
-        28000,
-        `SVG generation (${model})`
-      )
-    );
-    const rawOutput = (response.text || '').trim();
+    let rawOutput = '';
+    try {
+      const response = await generateWithModelFallback((model) =>
+        withAbortableTimeout(
+          (abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents,
+              config: {
+                systemInstruction: svgSystemInstruction,
+                abortSignal,
+                ...(model === MODEL_NAME
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+              },
+            }),
+          20000,
+          `SVG generation (${model})`
+        )
+      );
+      rawOutput = (response.text || '').trim();
+    } catch (svgErr: unknown) {
+      if (
+        !params.previousImage &&
+        (isTransientError(svgErr) || isQuotaExhaustedError(svgErr)) &&
+        process.env.GEMINI_API_KEY
+      ) {
+        rawOutput = (
+          await chatViaLiveApiFallback(
+            process.env.GEMINI_API_KEY,
+            svgSystemInstruction,
+            contents
+          )
+        ).trim();
+      } else {
+        throw svgErr;
+      }
+    }
 
     let svgCandidate = rawOutput;
     let caption = isSvgEdit || isRasterEdit
@@ -2028,25 +2139,27 @@ async function startServer() {
 
       if (Date.now() >= imageQuotaCooldownUntil) {
         try {
-          const expRes = await withTimeout(
-            ai.models.generateContent({
-              model: FALLBACK_MODEL_NAME,
-              contents: expansionInput,
-              config: {
-                systemInstruction: expansionInstruction,
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    expandedPrompt: { type: Type.STRING },
-                    visualType: { type: Type.STRING, enum: ['diagram', 'creative'] },
-                    caption: { type: Type.STRING },
+          const expRes = await withAbortableTimeout(
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: FALLBACK_MODEL_NAME,
+                contents: expansionInput,
+                config: {
+                  abortSignal,
+                  systemInstruction: expansionInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      expandedPrompt: { type: Type.STRING },
+                      visualType: { type: Type.STRING, enum: ['diagram', 'creative'] },
+                      caption: { type: Type.STRING },
+                    },
+                    required: ['expandedPrompt', 'visualType', 'caption'],
                   },
-                  required: ['expandedPrompt', 'visualType', 'caption'],
                 },
-              },
-            }),
-            10000,
+              }),
+            7000,
             'Image prompt expansion'
           );
           const parsedExp = JSON.parse((expRes.text || '{}').trim()) as {
@@ -2098,24 +2211,26 @@ async function startServer() {
       if (Date.now() >= imageQuotaCooldownUntil) {
         for (const candidate of imageModels) {
           try {
-            imageResponse = await withTimeout(
-              ai.models.generateContent({
-                model: candidate.model,
-                contents: imageContents,
-                config: {
-                  imageConfig: candidate.includeImageSize
-                    ? { aspectRatio: '4:3', imageSize: '1K' }
-                    : { aspectRatio: '4:3' },
-                },
-              }),
-              14000,
+            imageResponse = await withAbortableTimeout(
+              (abortSignal) =>
+                ai.models.generateContent({
+                  model: candidate.model,
+                  contents: imageContents,
+                  config: {
+                    abortSignal,
+                    imageConfig: candidate.includeImageSize
+                      ? { aspectRatio: '4:3', imageSize: '1K' }
+                      : { aspectRatio: '4:3' },
+                  },
+                }),
+              11000,
               `Image generation (${candidate.model})`
             );
             break;
           } catch (err: unknown) {
             lastImageErr = err;
             const errStatus = (err as { status?: unknown })?.status;
-            if (isQuotaExhaustedError(err) || errStatus === 403 || errStatus === 400) {
+            if (isQuotaExhaustedError(err) || errStatus === 403 || errStatus === 404 || errStatus === 400) {
               break;
             }
           }
@@ -2145,19 +2260,22 @@ async function startServer() {
         return;
       }
 
-      // Check for genuine API key configuration errors before falling back
+      // Check for genuine API key configuration errors before falling back to SVG
       if (lastImageErr) {
         const { status, userMessage } = formatFriendlyGeminiError(lastImageErr);
         const rawErrStr = lastImageErr instanceof Error ? lastImageErr.message : String(lastImageErr);
-        if (
-          rawErrStr.includes('API_KEY_INVALID') ||
-          (status === 403 && rawErrStr.includes('PERMISSION_DENIED') && !rawErrStr.includes('paid'))
-        ) {
+        if (rawErrStr.includes('API_KEY_INVALID')) {
           res.status(status).json({ error: userMessage });
           return;
         }
-        if (status === 429 || isQuotaExhaustedError(lastImageErr)) {
-          imageQuotaCooldownUntil = Date.now() + 120_000;
+        if (
+          status === 429 ||
+          status === 403 ||
+          status === 404 ||
+          isQuotaExhaustedError(lastImageErr) ||
+          isTransientError(lastImageErr)
+        ) {
+          imageQuotaCooldownUntil = Date.now() + 180_000;
         }
       }
 

@@ -60,6 +60,12 @@ function getAuthErrorMessage(err: unknown, fallback: string): string {
       return 'Too many attempts. Please wait a moment and try again.';
     case 'auth/popup-closed-by-user':
       return 'Re-authentication popup was closed before completing.';
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the verification popup. Please allow popups for this site and try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Verification popup was cancelled because another window opened. Please try again.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for Google popup re-authentication.';
     case 'auth/operation-not-allowed':
       return 'This email update method requires verification enabled in Firebase Console.';
     default:

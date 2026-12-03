@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   query,
@@ -14,11 +15,67 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  reportFirestoreError,
+} from './firebase';
 import type { ChatMessage, QuizData, StudySession } from '../types/study';
 
 const FIRESTORE_DOC_ROOT = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/${FIRESTORE_DOC_ROOT}`;
+
+const inFlightSessionCreations = new Map<string, Promise<boolean>>();
+const inFlightSessionWriteQueues = new Map<string, Promise<void>>();
+
+async function refreshVerifiedIdToken(): Promise<boolean> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return false;
+  try {
+    await currentUser.getIdToken(true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function enqueueSessionWrite<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = inFlightSessionWriteQueues.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const tracked = next.then(
+    () => undefined,
+    () => undefined
+  );
+  inFlightSessionWriteQueues.set(key, tracked);
+  void tracked.finally(() => {
+    if (inFlightSessionWriteQueues.get(key) === tracked) {
+      inFlightSessionWriteQueues.delete(key);
+    }
+  });
+  return next;
+}
+
+const SDK_OP_TIMEOUT_MS = 6000;
+
+function withSdkTimeout<T>(promise: Promise<T>, timeoutMs = SDK_OP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Could not reach Cloud Firestore within timeout (client is offline).'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function isOfflineOrUnavailableError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -33,6 +90,18 @@ function isOfflineOrUnavailableError(err: unknown): boolean {
     message.includes('failed to get document') ||
     message.includes('network error') ||
     message.includes('network request failed')
+  );
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '').toLowerCase() : '';
+  const message =
+    err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    message.includes('missing or insufficient permissions') ||
+    message.includes('permission_denied')
   );
 }
 
@@ -206,7 +275,8 @@ async function saveChatMessageViaRest(
   uid: string,
   cleanSessionId: string,
   cleanMsgId: string,
-  message: ChatMessage
+  message: ChatMessage,
+  sessionFallback?: { title?: string; topic?: string }
 ): Promise<boolean> {
   const currentUser = auth.currentUser;
   if (!currentUser || currentUser.uid !== uid) return false;
@@ -218,12 +288,14 @@ async function saveChatMessageViaRest(
     return false;
   }
 
+  const safeRole = message.role === 'assistant' ? 'assistant' : 'user';
+  const safeText = clampString(String(message.text ?? '') || ' ', 60000);
   const fields: Record<string, unknown> = {
     id: { stringValue: cleanMsgId },
     userId: { stringValue: uid },
     sessionId: { stringValue: cleanSessionId },
-    role: { stringValue: message.role },
-    text: { stringValue: clampString(message.text || ' ', 60000) },
+    role: { stringValue: safeRole },
+    text: { stringValue: safeText },
     isCheckIn: { booleanValue: Boolean(message.isCheckIn) },
   };
 
@@ -266,27 +338,56 @@ async function saveChatMessageViaRest(
     };
   }
 
-  const commitRes = await fetch(`${FIRESTORE_REST_BASE}:commit`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: `${FIRESTORE_DOC_ROOT}/users/${uid}/sessions/${cleanSessionId}/messages/${cleanMsgId}`,
-            fields,
+  const commitWrite = () =>
+    fetch(`${FIRESTORE_REST_BASE}:commit`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/users/${uid}/sessions/${cleanSessionId}/messages/${cleanMsgId}`,
+              fields,
+            },
+            currentDocument: { exists: false },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            ],
           },
-          currentDocument: { exists: false },
-          updateTransforms: [
-            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-          ],
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    });
+
+  let commitRes = await commitWrite();
+
+  if (commitRes.status === 403) {
+    const msgCheckUrl = `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}/sessions/${encodeURIComponent(cleanSessionId)}/messages/${encodeURIComponent(cleanMsgId)}`;
+    const existingMsgRes = await fetch(msgCheckUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (existingMsgRes.ok) {
+      return true;
+    }
+
+    const sessionCheckUrl = `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}/sessions/${encodeURIComponent(cleanSessionId)}`;
+    const parentSessionRes = await fetch(sessionCheckUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (parentSessionRes.status === 404) {
+      const recreated = await createStudySessionViaRest(
+        uid,
+        cleanSessionId,
+        clampString(String(sessionFallback?.title ?? '').trim() || 'Study Session', 200),
+        clampString(String(sessionFallback?.topic ?? '').trim(), 200)
+      );
+      if (recreated) {
+        commitRes = await commitWrite();
+      }
+    }
+  }
 
   if (commitRes.status === 403) {
     throw new Error('Missing or insufficient permissions.');
@@ -298,29 +399,37 @@ function safeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'id_default';
 }
 
-function clampString(val: string, max: number): string {
-  return val.length > max ? val.slice(0, max) : val;
+function clampString(val: unknown, max: number): string {
+  const str = typeof val === 'string' ? val : String(val ?? '');
+  return str.length > max ? str.slice(0, max) : str;
 }
 
 function sanitizeQuizForFirestore(quiz: QuizData): QuizData {
+  const safeIntro =
+    clampString(String(quiz.intro ?? '').trim() || 'Quick review from your study block:', 1000) ||
+    'Quick review from your study block:';
+
   return {
-    intro: clampString(quiz.intro || 'Quick review from your study block:', 1000),
-    questions: quiz.questions.slice(0, 2).map((q) => {
-      const options = (q.options || ['Yes', 'No'])
+    intro: safeIntro,
+    questions: quiz.questions.slice(0, 5).map((q) => {
+      const rawOptions = Array.isArray(q.options) ? q.options : ['Yes', 'No'];
+      const options = rawOptions
         .slice(0, 5)
-        .map((opt) => clampString(String(opt), 500));
-      if (options.length < 2) {
-        options.push('Review notes');
+        .map((opt) => clampString(String(opt ?? '').trim() || 'Option', 500));
+      while (options.length < 2) {
+        options.push(options.length === 0 ? 'Yes' : 'No');
       }
-      const correctIndex =
-        typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < options.length
-          ? q.correctIndex
+      const rawCorrect =
+        typeof q.correctIndex === 'number' && Number.isFinite(q.correctIndex)
+          ? Math.floor(q.correctIndex)
           : 0;
+      const correctIndex =
+        rawCorrect >= 0 && rawCorrect < options.length ? rawCorrect : 0;
       return {
-        question: clampString(q.question || 'Review question', 1000),
+        question: clampString(String(q.question ?? '').trim() || 'Review question', 1000),
         options,
         correctIndex,
-        explanation: clampString(q.explanation || '', 1500),
+        explanation: clampString(String(q.explanation ?? ''), 1500),
       };
     }),
   };
@@ -341,16 +450,18 @@ export async function ensureUserProfile(
   const ref = doc(db, 'users', uid);
   const cleanName = clampString(displayName.trim() || 'Student', 120);
   try {
-    const snap = await getDoc(ref);
+    const snap = await withSdkTimeout(getDoc(ref));
     if (!snap.exists()) {
-      await setDoc(ref, {
-        uid,
-        displayName: cleanName,
-        totalCompletedPomodoros: 0,
-        totalFocusMinutes: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withSdkTimeout(
+        setDoc(ref, {
+          uid,
+          displayName: cleanName,
+          totalCompletedPomodoros: 0,
+          totalFocusMinutes: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
       return { totalCompletedPomodoros: 0, totalFocusMinutes: 0 };
     }
     const data = snap.data();
@@ -384,11 +495,13 @@ export async function updateUserPomodoroStats(
 ): Promise<void> {
   const userPath = `users/${uid}`;
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      totalCompletedPomodoros: Math.max(0, Math.min(100000, Math.floor(totalCompletedPomodoros))),
-      totalFocusMinutes: Math.max(0, Math.min(10000000, Math.floor(totalFocusMinutes))),
-      updatedAt: serverTimestamp(),
-    });
+    await withSdkTimeout(
+      updateDoc(doc(db, 'users', uid), {
+        totalCompletedPomodoros: Math.max(0, Math.min(100000, Math.floor(totalCompletedPomodoros))),
+        totalFocusMinutes: Math.max(0, Math.min(10000000, Math.floor(totalFocusMinutes))),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
     if (isOfflineOrUnavailableError(err) || code === 'not-found') {
@@ -406,10 +519,12 @@ export async function updateUserDisplayName(
   const userPath = `users/${uid}`;
   const cleanName = clampString(displayName.trim() || 'Student', 120);
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      displayName: cleanName,
-      updatedAt: serverTimestamp(),
-    });
+    await withSdkTimeout(
+      updateDoc(doc(db, 'users', uid), {
+        displayName: cleanName,
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
     if (isOfflineOrUnavailableError(err) || code === 'not-found') {
@@ -422,7 +537,8 @@ export async function updateUserDisplayName(
 
 export function subscribeUserSessions(
   uid: string,
-  onChange: (sessions: StudySession[]) => void
+  onChange: (sessions: StudySession[]) => void,
+  onError?: (err: Error) => void
 ): () => void {
   const sessionsPath = `users/${uid}/sessions`;
   const q = query(
@@ -452,6 +568,10 @@ export function subscribeUserSessions(
         console.warn('Session history listener waiting for Firestore connection.');
         return;
       }
+      if (onError) {
+        onError(reportFirestoreError(error, OperationType.LIST, sessionsPath));
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, sessionsPath);
     }
   );
@@ -460,7 +580,8 @@ export function subscribeUserSessions(
 export function subscribeSessionMessages(
   uid: string,
   sessionId: string,
-  onChange: (messages: ChatMessage[]) => void
+  onChange: (messages: ChatMessage[]) => void,
+  onError?: (err: Error) => void
 ): () => void {
   const messagesPath = `users/${uid}/sessions/${sessionId}/messages`;
   const q = query(
@@ -494,6 +615,10 @@ export function subscribeSessionMessages(
         console.warn('Session messages listener waiting for Firestore connection.');
         return;
       }
+      if (onError) {
+        onError(reportFirestoreError(error, OperationType.LIST, messagesPath));
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, messagesPath);
     }
   );
@@ -506,40 +631,74 @@ export async function createStudySession(
   topic: string
 ): Promise<boolean> {
   const cleanId = safeId(sessionId);
+  const flightKey = `${uid}/${cleanId}`;
+  const existingFlight = inFlightSessionCreations.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
   const path = `users/${uid}/sessions/${cleanId}`;
   const sessionRef = doc(db, 'users', uid, 'sessions', cleanId);
   const cleanTitle = clampString(title.trim() || 'Study Session', 200);
   const cleanTopic = clampString(topic.trim(), 200);
-  try {
-    const snap = await getDoc(sessionRef);
-    if (snap.exists()) {
+
+  const runCreate = async (): Promise<boolean> => {
+    const attemptWrite = async () => {
+      const snap = await withSdkTimeout(getDocFromServer(sessionRef));
+      if (snap.exists()) {
+        return true;
+      }
+      await withSdkTimeout(
+        setDoc(sessionRef, {
+          id: cleanId,
+          userId: uid,
+          title: cleanTitle,
+          topic: cleanTopic,
+          completedPomodoros: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
       return true;
-    }
-    await setDoc(sessionRef, {
-      id: cleanId,
-      userId: uid,
-      title: cleanTitle,
-      topic: cleanTopic,
-      completedPomodoros: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return true;
-  } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      try {
-        const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
-        if (synced) return true;
-      } catch (restErr) {
-        if (!isOfflineOrUnavailableError(restErr)) {
-          handleFirestoreError(restErr, OperationType.CREATE, path);
+    };
+
+    try {
+      return await attemptWrite();
+    } catch (err) {
+      if (isOfflineOrUnavailableError(err)) {
+        try {
+          const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
+          if (synced) return true;
+        } catch (restErr) {
+          if (!isOfflineOrUnavailableError(restErr)) {
+            handleFirestoreError(restErr, OperationType.CREATE, path);
+          }
+        }
+        console.warn('Firestore client is temporarily offline; session creation will retry when online.');
+        return false;
+      }
+      if (isPermissionDeniedError(err)) {
+        await refreshVerifiedIdToken();
+        try {
+          return await attemptWrite();
+        } catch (retryErr) {
+          if (isOfflineOrUnavailableError(retryErr)) {
+            return false;
+          }
+          handleFirestoreError(retryErr, OperationType.CREATE, path);
         }
       }
-      console.warn('Firestore client is temporarily offline; session creation will retry when online.');
-      return false;
+      handleFirestoreError(err, OperationType.CREATE, path);
     }
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  };
+
+  const promise = runCreate().finally(() => {
+    if (inFlightSessionCreations.get(flightKey) === promise) {
+      inFlightSessionCreations.delete(flightKey);
+    }
+  });
+  inFlightSessionCreations.set(flightKey, promise);
+  return promise;
 }
 
 export async function updateStudySessionMeta(
@@ -563,7 +722,7 @@ export async function updateStudySessionMeta(
   }
 
   try {
-    await updateDoc(doc(db, 'users', uid, 'sessions', cleanId), payload);
+    await withSdkTimeout(updateDoc(doc(db, 'users', uid, 'sessions', cleanId), payload));
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
     if (isOfflineOrUnavailableError(err) || code === 'not-found') {
@@ -577,52 +736,105 @@ export async function updateStudySessionMeta(
 export async function saveChatMessage(
   uid: string,
   sessionId: string,
-  message: ChatMessage
+  message: ChatMessage,
+  sessionFallback?: { title?: string; topic?: string }
 ): Promise<void> {
   const cleanSessionId = safeId(sessionId);
   const cleanMsgId = safeId(message.id);
-  const path = `users/${uid}/sessions/${cleanSessionId}/messages/${cleanMsgId}`;
+  const flightKey = `${uid}/${cleanSessionId}`;
 
-  const docPayload: Record<string, unknown> = {
-    id: cleanMsgId,
-    userId: uid,
-    sessionId: cleanSessionId,
-    role: message.role,
-    text: clampString(message.text || ' ', 60000),
-    isCheckIn: Boolean(message.isCheckIn),
-    createdAt: serverTimestamp(),
-  };
+  return enqueueSessionWrite(flightKey, async () => {
+    const pendingSessionCreate = inFlightSessionCreations.get(flightKey);
+    if (pendingSessionCreate) {
+      await pendingSessionCreate.catch(() => false);
+    }
 
-  if (message.attachmentLabels && message.attachmentLabels.length > 0) {
-    docPayload.attachmentLabels = message.attachmentLabels
-      .slice(0, 8)
-      .map((label) => clampString(label, 160));
-  }
+    const path = `users/${uid}/sessions/${cleanSessionId}/messages/${cleanMsgId}`;
+    const sessionRef = doc(db, 'users', uid, 'sessions', cleanSessionId);
+    const msgRef = doc(db, 'users', uid, 'sessions', cleanSessionId, 'messages', cleanMsgId);
 
-  if (message.quiz && message.quiz.questions && message.quiz.questions.length > 0) {
-    docPayload.quiz = sanitizeQuizForFirestore(message.quiz);
-  }
+    const safeRole = message.role === 'assistant' ? 'assistant' : 'user';
+    const docPayload: Record<string, unknown> = {
+      id: cleanMsgId,
+      userId: uid,
+      sessionId: cleanSessionId,
+      role: safeRole,
+      text: clampString(String(message.text ?? '') || ' ', 60000),
+      isCheckIn: Boolean(message.isCheckIn),
+      createdAt: serverTimestamp(),
+    };
 
-  try {
-    await setDoc(
-      doc(db, 'users', uid, 'sessions', cleanSessionId, 'messages', cleanMsgId),
-      docPayload
-    );
-  } catch (err) {
-    if (isOfflineOrUnavailableError(err)) {
-      try {
-        const synced = await saveChatMessageViaRest(uid, cleanSessionId, cleanMsgId, message);
-        if (synced) return;
-      } catch (restErr) {
-        if (!isOfflineOrUnavailableError(restErr)) {
-          handleFirestoreError(restErr, OperationType.CREATE, path);
+    if (message.attachmentLabels && message.attachmentLabels.length > 0) {
+      docPayload.attachmentLabels = message.attachmentLabels
+        .slice(0, 8)
+        .map((label) => clampString(label, 160));
+    }
+
+    if (message.quiz && message.quiz.questions && message.quiz.questions.length > 0) {
+      docPayload.quiz = sanitizeQuizForFirestore(message.quiz);
+    }
+
+    try {
+      await withSdkTimeout(setDoc(msgRef, docPayload));
+    } catch (err) {
+      if (isOfflineOrUnavailableError(err)) {
+        try {
+          const synced = await saveChatMessageViaRest(
+            uid,
+            cleanSessionId,
+            cleanMsgId,
+            message,
+            sessionFallback
+          );
+          if (synced) return;
+        } catch (restErr) {
+          if (!isOfflineOrUnavailableError(restErr)) {
+            handleFirestoreError(restErr, OperationType.CREATE, path);
+          }
+        }
+        console.warn('Firestore is offline; message persistence deferred.');
+        return;
+      }
+
+      if (isPermissionDeniedError(err)) {
+        await refreshVerifiedIdToken();
+
+        try {
+          const existingMsgSnap = await withSdkTimeout(getDocFromServer(msgRef));
+          if (existingMsgSnap.exists()) {
+            return;
+          }
+        } catch {
+          // Continue to check parent session existence
+        }
+
+        try {
+          const parentSessionSnap = await withSdkTimeout(getDocFromServer(sessionRef));
+          if (!parentSessionSnap.exists()) {
+            const recreated = await createStudySession(
+              uid,
+              cleanSessionId,
+              sessionFallback?.title || 'Study Session',
+              sessionFallback?.topic || ''
+            );
+            if (!recreated) {
+              return;
+            }
+          }
+          await withSdkTimeout(setDoc(msgRef, docPayload));
+          return;
+        } catch (retryErr) {
+          if (isOfflineOrUnavailableError(retryErr)) {
+            console.warn('Firestore is offline during message retry; persistence deferred.');
+            return;
+          }
+          handleFirestoreError(retryErr, OperationType.CREATE, path);
         }
       }
-      console.warn('Firestore is offline; message persistence deferred.');
-      return;
+
+      handleFirestoreError(err, OperationType.CREATE, path);
     }
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  });
 }
 
 export async function deleteStudySession(uid: string, sessionId: string): Promise<void> {

@@ -45,6 +45,7 @@ import {
   useAudioPlaybackTime,
   type AudioTimeSnapshot,
 } from '../hooks/useSpeechSynthesis';
+import studyWorkspaceBannerUrl from '../assets/images/study_workspace_banner_1795326453573.jpg';
 
 const BreakQuizCard = lazy(() =>
   import('./BreakQuizCard').then((m) => ({ default: m.BreakQuizCard }))
@@ -735,17 +736,20 @@ const UserMessageCard = memo(function UserMessageCard({
             </div>
           ) : (
             <>
-              <button
-                type="button"
-                disabled={isSending}
-                onClick={() => onResendMessage(msg)}
-                title="Resend message"
-                aria-label="Resend this message"
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-150 cursor-pointer disabled:opacity-0 group-hover:disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                <RotateCw className="w-3 h-3" />
-                <span>Resend</span>
-              </button>
+              {(Boolean(msg.attachments && msg.attachments.length > 0) ||
+                (msg.text.trim().length > 0 && !(msg.attachmentLabels && msg.attachmentLabels.length > 0))) && (
+                <button
+                  type="button"
+                  disabled={isSending}
+                  onClick={() => onResendMessage(msg)}
+                  title="Resend message"
+                  aria-label="Resend this message"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-150 cursor-pointer disabled:opacity-0 group-hover:disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <RotateCw className="w-3 h-3" />
+                  <span>Resend</span>
+                </button>
+              )}
               <span>You · {timeStr}</span>
             </>
           )}
@@ -994,7 +998,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
 
         {msg.quiz && (
           <Suspense fallback={null}>
-            <BreakQuizCard quiz={msg.quiz} onDiscussQuiz={onQuickPrompt} />
+            <BreakQuizCard
+              quiz={msg.quiz}
+              isBreakCheckIn={Boolean(msg.isCheckIn)}
+              onDiscussQuiz={onQuickPrompt}
+            />
           </Suspense>
         )}
       </div>
@@ -1309,7 +1317,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               <div className="relative h-40 sm:h-52 w-full bg-slate-100 dark:bg-slate-800">
                 {!bannerError ? (
                   <img
-                    src="/src/assets/images/study_workspace_banner_1795326453573.jpg"
+                    src={studyWorkspaceBannerUrl}
                     alt="Minimalist study desk with open geometry notebook and brass timer"
                     fetchPriority="high"
                     decoding="async"

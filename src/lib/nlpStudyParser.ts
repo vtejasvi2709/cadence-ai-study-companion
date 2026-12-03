@@ -82,9 +82,9 @@ export function parseNaturalStudyIntent(input: string): NaturalStudyIntent {
     }
   }
 
-  // 3. On-demand mini-quiz intent
+  // 3. On-demand quiz intent
   if (
-    /\b(quiz me|test me|give me a (quick |mini )?quiz|ask me (a couple |2 )?quiz questions)\b/.test(
+    /\b(quiz me|test me|give me a (?:quick |mini |practice |short |5-question )?quiz|make (?:me )?a quiz|create (?:me )?a quiz|generate (?:me )?a quiz|practice quiz|multiple[- ]choice quiz|ask me (?:some |a few |5 |five |a couple |2 )?quiz questions)\b/.test(
       lower
     )
   ) {
@@ -132,8 +132,16 @@ export function detectImageGenerationIntent(
 
   const lower = trimmed.toLowerCase();
 
-  // Never hijack explicit text/mermaid flowchart explanations or code requests
-  if (/\b(mermaid|markdown|code\s+block|explain\s+in\s+text|text\s+only)\b/.test(lower)) {
+  // Never hijack explicit text/mermaid flowchart explanations, quiz prompts, or diagram review/grading requests
+  if (
+    /\b(mermaid|markdown|code\s+block|explain\s+in\s+text|text\s+only|quiz|test\s+me)\b/.test(lower) ||
+    /\b(explain|grade|review|check|analyze|analyse|critique|evaluate|feedback)\b.*\b(diagram|drawing|sketch|chart|flowchart|canvas|image|work|solution)\b/.test(
+      lower
+    ) ||
+    /\b(diagram|drawing|sketch|canvas)\b.*\b(explain|grade|review|check|correct|feedback|right|wrong)\b/.test(
+      lower
+    )
+  ) {
     return { isImageRequest: false, mode: 'generate' };
   }
 
