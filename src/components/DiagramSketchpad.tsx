@@ -25,7 +25,9 @@ interface DiagramSketchpadProps {
 
 const CANVAS_WIDTH = 960;
 const CANVAS_HEIGHT = 580;
-const MAX_UNDO_STEPS = 25;
+const PROBE_WIDTH = 96;
+const PROBE_HEIGHT = 58;
+const MAX_UNDO_STEPS = 20;
 
 const PEN_COLORS = [
   { name: 'Slate Ink', hex: '#0f172a' },
@@ -41,6 +43,17 @@ const STROKE_WIDTHS = [
   { label: 'Medium', value: 4.5 },
   { label: 'Thick', value: 8 },
 ];
+
+function captureCanvasSnapshot(source: HTMLCanvasElement): HTMLCanvasElement {
+  const snap = document.createElement('canvas');
+  snap.width = CANVAS_WIDTH;
+  snap.height = CANVAS_HEIGHT;
+  const sCtx = snap.getContext('2d');
+  if (sCtx) {
+    sCtx.drawImage(source, 0, 0);
+  }
+  return snap;
+}
 
 function drawArrowOnContext(
   ctx: CanvasRenderingContext2D,
@@ -85,8 +98,14 @@ export function DiagramSketchpad({
 }: DiagramSketchpadProps) {
   const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const undoStackRef = useRef<ImageData[]>([]);
+  const drawCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const previewCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const probeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const undoStackRef = useRef<HTMLCanvasElement[]>([]);
   const isDrawingRef = useRef(false);
+  const hasInkRef = useRef(false);
+  const activeRectRef = useRef<DOMRect | null>(null);
   const startPointRef = useRef<{ x: number; y: number } | null>(null);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -109,12 +128,35 @@ export function DiagramSketchpad({
   } | null>(null);
   const [labelValue, setLabelValue] = useState('');
 
+  const getDrawCtx = useCallback((): CanvasRenderingContext2D | null => {
+    const canvas = drawCanvasRef.current;
+    if (!canvas) return null;
+    if (!drawCtxRef.current || drawCtxRef.current.canvas !== canvas) {
+      drawCtxRef.current = canvas.getContext('2d');
+    }
+    return drawCtxRef.current;
+  }, []);
+
+  const getPreviewCtx = useCallback((): CanvasRenderingContext2D | null => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return null;
+    if (!previewCtxRef.current || previewCtxRef.current.canvas !== canvas) {
+      previewCtxRef.current = canvas.getContext('2d');
+    }
+    return previewCtxRef.current;
+  }, []);
+
+  const markHasInk = useCallback((next: boolean) => {
+    if (hasInkRef.current !== next) {
+      hasInkRef.current = next;
+      setHasContent(next);
+    }
+  }, []);
+
   const pushUndoSnapshot = useCallback(() => {
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
-    const snapshot = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+    const snapshot = captureCanvasSnapshot(canvas);
     const next = [...undoStackRef.current, snapshot];
     if (next.length > MAX_UNDO_STEPS) {
       next.shift();
@@ -124,53 +166,61 @@ export function DiagramSketchpad({
   }, []);
 
   const clearPreview = useCallback(() => {
-    const preview = previewCanvasRef.current;
-    if (!preview) return;
-    const ctx = preview.getContext('2d');
+    const ctx = getPreviewCtx();
     ctx?.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  }, []);
+  }, [getPreviewCtx]);
 
   const checkHasInk = useCallback((): boolean => {
     const canvas = drawCanvasRef.current;
     if (!canvas) return false;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return false;
-    const data = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT).data;
-    for (let i = 3; i < data.length; i += 16) {
-      if (data[i] > 8) return true;
+    if (!probeCanvasRef.current) {
+      const probe = document.createElement('canvas');
+      probe.width = PROBE_WIDTH;
+      probe.height = PROBE_HEIGHT;
+      probeCanvasRef.current = probe;
+      probeCtxRef.current = probe.getContext('2d', { willReadFrequently: true });
+    }
+    const pCtx = probeCtxRef.current;
+    if (!pCtx) return hasInkRef.current;
+    pCtx.clearRect(0, 0, PROBE_WIDTH, PROBE_HEIGHT);
+    pCtx.drawImage(canvas, 0, 0, PROBE_WIDTH, PROBE_HEIGHT);
+    const data = pCtx.getImageData(0, 0, PROBE_WIDTH, PROBE_HEIGHT).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) return true;
     }
     return false;
   }, []);
 
   const handleUndo = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas || undoStackRef.current.length === 0) return;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (undoStackRef.current.length === 0) return;
+    const ctx = getDrawCtx();
     if (!ctx) return;
     const prev = undoStackRef.current.pop();
     if (prev) {
-      ctx.putImageData(prev, 0, 0);
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      ctx.drawImage(prev, 0, 0);
+      ctx.restore();
     }
     setCanUndo(undoStackRef.current.length > 0);
-    setHasContent(checkHasInk());
+    markHasInk(checkHasInk());
     setBoardError(null);
-  }, [checkHasInk]);
+  }, [checkHasInk, getDrawCtx, markHasInk]);
 
   const handleClearCanvas = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = getDrawCtx();
     if (!ctx) return;
-    if (checkHasInk()) {
+    if (hasInkRef.current || checkHasInk()) {
       pushUndoSnapshot();
     }
     ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     clearPreview();
     setPendingLabel(null);
     setLabelValue('');
-    setHasContent(false);
+    markHasInk(false);
     setBoardError(null);
-  }, [checkHasInk, pushUndoSnapshot, clearPreview]);
+  }, [checkHasInk, clearPreview, getDrawCtx, markHasInk, pushUndoSnapshot]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -203,8 +253,7 @@ export function DiagramSketchpad({
     if (!pendingLabel) return;
     const trimmed = labelValue.trim();
     if (trimmed) {
-      const canvas = drawCanvasRef.current;
-      const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+      const ctx = getDrawCtx();
       if (ctx) {
         pushUndoSnapshot();
         ctx.save();
@@ -215,26 +264,33 @@ export function DiagramSketchpad({
         ctx.textBaseline = 'middle';
         ctx.fillText(trimmed, pendingLabel.canvasX, pendingLabel.canvasY);
         ctx.restore();
-        setHasContent(true);
+        markHasInk(true);
         setBoardError(null);
       }
     }
     setPendingLabel(null);
     setLabelValue('');
-  }, [pendingLabel, labelValue, color, strokeWidth, pushUndoSnapshot]);
+  }, [pendingLabel, labelValue, color, strokeWidth, getDrawCtx, markHasInk, pushUndoSnapshot]);
 
-  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = previewCanvasRef.current || drawCanvasRef.current;
-    if (!canvas) return { x: 0, y: 0, leftPct: 0, topPct: 0 };
-    const rect = canvas.getBoundingClientRect();
-    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  const mapClientToCanvas = (clientX: number, clientY: number, rect: DOMRect) => {
+    const safeW = rect.width || 1;
+    const safeH = rect.height || 1;
+    const normX = Math.max(0, Math.min(1, (clientX - rect.left) / safeW));
+    const normY = Math.max(0, Math.min(1, (clientY - rect.top) / safeH));
     return {
       x: normX * CANVAS_WIDTH,
       y: normY * CANVAS_HEIGHT,
       leftPct: normX * 100,
       topPct: normY * 100,
     };
+  };
+
+  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect =
+      activeRectRef.current ||
+      (previewCanvasRef.current || drawCanvasRef.current)?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0, leftPct: 0, topPct: 0 };
+    return mapClientToCanvas(e.clientX, e.clientY, rect);
   };
 
   const renderShapeOnContext = (
@@ -282,9 +338,15 @@ export function DiagramSketchpad({
       commitTextLabel();
     }
 
-    const pt = getCanvasPoint(e);
+    const stageCanvas = previewCanvasRef.current || drawCanvasRef.current;
+    const rect = stageCanvas ? stageCanvas.getBoundingClientRect() : null;
+    activeRectRef.current = rect;
+    const pt = rect
+      ? mapClientToCanvas(e.clientX, e.clientY, rect)
+      : { x: 0, y: 0, leftPct: 0, topPct: 0 };
 
     if (tool === 'text') {
+      activeRectRef.current = null;
       setPendingLabel({
         canvasX: Math.min(CANVAS_WIDTH - 120, Math.max(16, pt.x)),
         canvasY: Math.min(CANVAS_HEIGHT - 24, Math.max(24, pt.y)),
@@ -302,48 +364,53 @@ export function DiagramSketchpad({
     lastPointRef.current = { x: pt.x, y: pt.y };
 
     if (tool === 'pen' || tool === 'eraser') {
-      const canvas = drawCanvasRef.current;
-      const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+      const ctx = getDrawCtx();
       if (!ctx) return;
-      ctx.save();
       ctx.globalCompositeOperation = tool === 'eraser' ? 'destination-out' : 'source-over';
       ctx.fillStyle = tool === 'eraser' ? 'rgba(0,0,0,1)' : color;
+      ctx.strokeStyle = tool === 'eraser' ? 'rgba(0,0,0,1)' : color;
+      ctx.lineWidth = tool === 'eraser' ? Math.max(18, strokeWidth * 4.5) : strokeWidth;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       const radius = tool === 'eraser' ? Math.max(10, strokeWidth * 2.4) : strokeWidth / 2;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
-      if (tool === 'pen') setHasContent(true);
+      if (tool === 'pen') markHasInk(true);
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isDrawingRef.current) return;
-    const pt = getCanvasPoint(e);
 
     if (tool === 'pen' || tool === 'eraser') {
-      const canvas = drawCanvasRef.current;
-      const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+      const ctx = getDrawCtx();
       const prev = lastPointRef.current;
-      if (!ctx || !prev) return;
+      const rect = activeRectRef.current;
+      if (!ctx || !prev || !rect) return;
 
-      ctx.save();
-      ctx.globalCompositeOperation = tool === 'eraser' ? 'destination-out' : 'source-over';
-      ctx.strokeStyle = tool === 'eraser' ? 'rgba(0,0,0,1)' : color;
-      ctx.lineWidth = tool === 'eraser' ? Math.max(18, strokeWidth * 4.5) : strokeWidth;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
+      const coalesced =
+        typeof e.nativeEvent.getCoalescedEvents === 'function'
+          ? e.nativeEvent.getCoalescedEvents()
+          : null;
+      const events = coalesced && coalesced.length > 0 ? coalesced : [e.nativeEvent];
+
       ctx.beginPath();
       ctx.moveTo(prev.x, prev.y);
-      ctx.lineTo(pt.x, pt.y);
+      let nextX = prev.x;
+      let nextY = prev.y;
+      for (let i = 0; i < events.length; i++) {
+        const pt = mapClientToCanvas(events[i].clientX, events[i].clientY, rect);
+        ctx.lineTo(pt.x, pt.y);
+        nextX = pt.x;
+        nextY = pt.y;
+      }
       ctx.stroke();
-      ctx.restore();
 
-      lastPointRef.current = { x: pt.x, y: pt.y };
-      if (tool === 'pen') setHasContent(true);
+      lastPointRef.current = { x: nextX, y: nextY };
     } else if (startPointRef.current) {
-      const preview = previewCanvasRef.current;
-      const pCtx = preview?.getContext('2d');
+      const pt = getCanvasPoint(e);
+      const pCtx = getPreviewCtx();
       if (!pCtx) return;
       pCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
       renderShapeOnContext(
@@ -369,10 +436,19 @@ export function DiagramSketchpad({
       // ignore pointer capture errors
     }
 
-    if ((tool === 'rect' || tool === 'circle' || tool === 'arrow') && startPointRef.current) {
+    if (tool === 'pen' || tool === 'eraser') {
+      const ctx = getDrawCtx();
+      if (ctx) {
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      if (tool === 'eraser') {
+        markHasInk(checkHasInk());
+      } else {
+        markHasInk(true);
+      }
+    } else if ((tool === 'rect' || tool === 'circle' || tool === 'arrow') && startPointRef.current) {
       const pt = getCanvasPoint(e);
-      const canvas = drawCanvasRef.current;
-      const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+      const ctx = getDrawCtx();
       clearPreview();
       if (ctx) {
         const dist = Math.hypot(pt.x - startPointRef.current.x, pt.y - startPointRef.current.y);
@@ -385,16 +461,15 @@ export function DiagramSketchpad({
             pt.x,
             pt.y
           );
-          setHasContent(true);
+          markHasInk(true);
         } else {
           undoStackRef.current.pop();
           setCanUndo(undoStackRef.current.length > 0);
         }
       }
-    } else {
-      setHasContent(checkHasInk());
     }
 
+    activeRectRef.current = null;
     startPointRef.current = null;
     lastPointRef.current = null;
   };
@@ -407,6 +482,7 @@ export function DiagramSketchpad({
 
     const drawCanvas = drawCanvasRef.current;
     if (!drawCanvas || !checkHasInk()) {
+      markHasInk(false);
       setBoardError('Draw a concept, equation, or label on the board before sending.');
       return;
     }
@@ -488,7 +564,7 @@ export function DiagramSketchpad({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/70"
       role="dialog"
       aria-modal="true"
       aria-label="Concept Diagram Sketchpad"

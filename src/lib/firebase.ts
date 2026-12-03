@@ -93,14 +93,31 @@ export function handleFirestoreError(
   throw reportFirestoreError(error, operationType, path);
 }
 
+let sdkChannelDegradedUntilMs = 0;
+
+export function markSdkChannelDegraded(durationMs = 45_000): void {
+  sdkChannelDegradedUntilMs = Math.max(sdkChannelDegradedUntilMs, Date.now() + durationMs);
+}
+
+export function markSdkChannelHealthy(): void {
+  sdkChannelDegradedUntilMs = 0;
+}
+
+export function isSdkChannelDegraded(): boolean {
+  return Date.now() < sdkChannelDegradedUntilMs;
+}
+
 async function testConnection() {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    markSdkChannelDegraded();
     return;
   }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    markSdkChannelHealthy();
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
+      markSdkChannelDegraded();
       try {
         const restRes = await fetch(
           `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/test/connection?key=${firebaseConfig.apiKey}`
@@ -113,6 +130,14 @@ async function testConnection() {
         // Network unreachable
       }
       console.error('Please check your Firebase configuration.');
+      return;
+    }
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code || '').toLowerCase()
+        : '';
+    if (code === 'permission-denied') {
+      markSdkChannelHealthy();
     }
   }
 }

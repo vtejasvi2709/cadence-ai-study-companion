@@ -748,7 +748,11 @@ async function chatViaLiveApiFallback(
         }
       } else {
         if (isLatestTurn) {
-          throw new Error('Attached visual/PDF file requires multimodal model availability.');
+          const err = new Error(
+            'Attached visual/PDF file requires multimodal model availability.'
+          ) as Error & { status?: number };
+          err.status = 503;
+          throw err;
         }
         partStrings.push('[Earlier attached study file]');
       }

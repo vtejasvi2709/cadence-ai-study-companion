@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   FileText,
   Headphones,
@@ -16,7 +16,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AttachmentItem } from '../types/study';
-import type { LiveTalkStatus } from '../hooks/useLiveTalk';
+import { useLiveTalkTranscript, type LiveTalkStatus } from '../hooks/useLiveTalk';
+import {
+  useVoiceRecorderStatus,
+  type VoiceRecorderSnapshot,
+} from '../hooks/useVoiceRecorder';
 import {
   classifyStudyFile,
   extractDocumentText,
@@ -26,12 +30,13 @@ import {
 interface MultimodalComposerProps {
   isSending: boolean;
   isRecording: boolean;
-  recordingSeconds: number;
+  subscribeRecorderStatus: (listener: () => void) => () => void;
+  getRecorderStatusSnapshot: () => VoiceRecorderSnapshot;
   recorderError: string | null;
-  liveTranscript?: string;
   isLiveTalkActive: boolean;
   liveTalkStatus: LiveTalkStatus;
-  liveTalkTranscript: string;
+  subscribeLiveTranscript: (listener: () => void) => () => void;
+  getLiveTranscriptSnapshot: () => string;
   liveTalkError: string | null;
   hasStudyContext?: boolean;
   isSketchpadOpen?: boolean;
@@ -76,15 +81,132 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+const LiveTalkStatusBar = memo(function LiveTalkStatusBar({
+  liveTalkStatus,
+  subscribeLiveTranscript,
+  getLiveTranscriptSnapshot,
+  onEndLiveTalk,
+}: {
+  liveTalkStatus: LiveTalkStatus;
+  subscribeLiveTranscript: (listener: () => void) => () => void;
+  getLiveTranscriptSnapshot: () => string;
+  onEndLiveTalk: () => void;
+}) {
+  const liveTalkTranscript = useLiveTalkTranscript(
+    subscribeLiveTranscript,
+    getLiveTranscriptSnapshot
+  );
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center justify-between gap-2.5 sm:gap-3 px-3 sm:px-4 py-2.5 bg-sky-50/90 dark:bg-slate-800 border border-sky-200 dark:border-sky-700/70 rounded-xl"
+    >
+      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <div className="inline-flex items-center gap-1.5 shrink-0">
+          {liveTalkStatus === 'listening' ? (
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+          ) : liveTalkStatus === 'thinking' ? (
+            <Loader2 className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400 animate-spin" />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400 animate-pulse" />
+          )}
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+            {liveTalkStatus === 'listening'
+              ? 'Listening'
+              : liveTalkStatus === 'thinking'
+                ? 'Thinking...'
+                : 'Cadence Speaking'}
+          </span>
+        </div>
+
+        <span className="text-xs text-slate-600 dark:text-slate-300 truncate min-w-0">
+          {liveTalkTranscript
+            ? `"${liveTalkTranscript}"`
+            : 'Speak in any language — pauses auto-send'}
+        </span>
+      </div>
+
+      <button
+        type="button"
+        onClick={onEndLiveTalk}
+        aria-label="End Call"
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 transition-colors shrink-0 cursor-pointer"
+      >
+        <PhoneOff className="w-3.5 h-3.5" />
+        <span>End Call</span>
+      </button>
+    </div>
+  );
+});
+
+const RecordingStatusBar = memo(function RecordingStatusBar({
+  subscribeRecorderStatus,
+  getRecorderStatusSnapshot,
+  onCancelRecording,
+  onSendVoice,
+}: {
+  subscribeRecorderStatus: (listener: () => void) => () => void;
+  getRecorderStatusSnapshot: () => VoiceRecorderSnapshot;
+  onCancelRecording: () => void;
+  onSendVoice: () => void;
+}) {
+  const { recordingSeconds, liveTranscript } = useVoiceRecorderStatus(
+    subscribeRecorderStatus,
+    getRecorderStatusSnapshot
+  );
+
+  return (
+    <div className="flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 rounded-xl">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+        <span className="text-xs font-semibold text-rose-700 dark:text-rose-300 shrink-0">
+          Recording Voice
+        </span>
+        <span className="font-mono text-sm font-semibold text-rose-900 dark:text-rose-100 tabular-nums shrink-0">
+          {formatRecordingClock(recordingSeconds)}
+        </span>
+        {liveTranscript ? (
+          <span className="text-xs text-slate-700 dark:text-slate-200 truncate italic">
+            &ldquo;{liveTranscript}&rdquo;
+          </span>
+        ) : (
+          <span className="text-xs text-slate-400 dark:text-slate-400 hidden sm:inline truncate">
+            (Listening — English, Telugu, Tamil, Hindi...)
+          </span>
+        )}
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onCancelRecording}
+          className="px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={onSendVoice}
+          className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 cursor-pointer"
+        >
+          <Square className="w-3 h-3 fill-current" />
+          <span>Send Voice</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export const MultimodalComposer = memo(function MultimodalComposer({
   isSending,
   isRecording,
-  recordingSeconds,
+  subscribeRecorderStatus,
+  getRecorderStatusSnapshot,
   recorderError,
-  liveTranscript,
   isLiveTalkActive,
   liveTalkStatus,
-  liveTalkTranscript,
+  subscribeLiveTranscript,
+  getLiveTranscriptSnapshot,
   liveTalkError,
   hasStudyContext = false,
   isSketchpadOpen = false,
@@ -108,6 +230,18 @@ export const MultimodalComposer = memo(function MultimodalComposer({
   const [quizTopicInput, setQuizTopicInput] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stoppingVoiceRef = useRef(false);
+  const attachmentsRef = useRef<AttachmentItem[]>(attachments);
+  attachmentsRef.current = attachments;
+
+  useEffect(() => {
+    return () => {
+      for (const att of attachmentsRef.current) {
+        if (att.previewUrl && att.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(att.previewUrl);
+        }
+      }
+    };
+  }, []);
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     onUserActivity?.();
@@ -387,83 +521,19 @@ export const MultimodalComposer = memo(function MultimodalComposer({
 
         {/* Live Talk Bar, Recording Bar, or Standard Composer */}
         {isLiveTalkActive ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex items-center justify-between gap-2.5 sm:gap-3 px-3 sm:px-4 py-2.5 bg-sky-50/90 dark:bg-slate-800 border border-sky-200 dark:border-sky-700/70 rounded-xl"
-          >
-            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-              <div className="inline-flex items-center gap-1.5 shrink-0">
-                {liveTalkStatus === 'listening' ? (
-                  <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                ) : liveTalkStatus === 'thinking' ? (
-                  <Loader2 className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400 animate-spin" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400 animate-pulse" />
-                )}
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
-                  {liveTalkStatus === 'listening'
-                    ? 'Listening'
-                    : liveTalkStatus === 'thinking'
-                      ? 'Thinking...'
-                      : 'Cadence Speaking'}
-                </span>
-              </div>
-
-              <span className="text-xs text-slate-600 dark:text-slate-300 truncate min-w-0">
-                {liveTalkTranscript
-                  ? `"${liveTalkTranscript}"`
-                  : 'Speak in any language — pauses auto-send'}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={onEndLiveTalk}
-              aria-label="End Call"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 transition-colors shrink-0 cursor-pointer"
-            >
-              <PhoneOff className="w-3.5 h-3.5" />
-              <span>End Call</span>
-            </button>
-          </div>
+          <LiveTalkStatusBar
+            liveTalkStatus={liveTalkStatus}
+            subscribeLiveTranscript={subscribeLiveTranscript}
+            getLiveTranscriptSnapshot={getLiveTranscriptSnapshot}
+            onEndLiveTalk={onEndLiveTalk}
+          />
         ) : isRecording ? (
-          <div className="flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 rounded-xl">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-              <span className="text-xs font-semibold text-rose-700 dark:text-rose-300 shrink-0">
-                Recording Voice
-              </span>
-              <span className="font-mono text-sm font-semibold text-rose-900 dark:text-rose-100 tabular-nums shrink-0">
-                {formatRecordingClock(recordingSeconds)}
-              </span>
-              {liveTranscript ? (
-                <span className="text-xs text-slate-700 dark:text-slate-200 truncate italic">
-                  &ldquo;{liveTranscript}&rdquo;
-                </span>
-              ) : (
-                <span className="text-xs text-slate-400 dark:text-slate-400 hidden sm:inline truncate">
-                  (Listening — English, Telugu, Tamil, Hindi...)
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onCancelRecording}
-                className="px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleStopAndSendVoice}
-                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 cursor-pointer"
-              >
-                <Square className="w-3 h-3 fill-current" />
-                <span>Send Voice</span>
-              </button>
-            </div>
-          </div>
+          <RecordingStatusBar
+            subscribeRecorderStatus={subscribeRecorderStatus}
+            getRecorderStatusSnapshot={getRecorderStatusSnapshot}
+            onCancelRecording={onCancelRecording}
+            onSendVoice={() => void handleStopAndSendVoice()}
+          />
         ) : (
           <form
             onSubmit={handleSubmit}

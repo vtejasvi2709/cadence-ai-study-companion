@@ -822,7 +822,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   getAudioTimeSnapshot,
   isLoadingVoice,
   speechSupported,
-  markdownRehypePlugins,
+  searchHighlightQuery,
   onSpeakMessage,
   onSpeakSection,
   onTogglePlayPause,
@@ -836,7 +836,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   getAudioTimeSnapshot: () => AudioTimeSnapshot;
   isLoadingVoice: boolean;
   speechSupported: boolean;
-  markdownRehypePlugins: NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
+  searchHighlightQuery: string;
   onSpeakMessage: (id: string, text: string) => void;
   onSpeakSection: (id: string, fullText: string, sectionText: string) => void;
   onTogglePlayPause: (id: string) => void;
@@ -850,6 +850,30 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         minute: '2-digit',
       }),
     [msg.createdAtMs]
+  );
+
+  const markdownRehypePlugins = useMemo(() => {
+    if (!searchHighlightQuery) return BASE_REHYPE_PLUGINS;
+    const lower = searchHighlightQuery.toLowerCase();
+    return [
+      rehypeKatex,
+      () => (tree: unknown) => {
+        highlightHastTree(tree as HastNode, searchHighlightQuery, lower);
+      },
+    ] as NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
+  }, [searchHighlightQuery]);
+
+  const svgContent = msg.generatedImage?.svgContent;
+  const svgPrompt = msg.generatedImage?.prompt;
+  const renderedSafeSvg = useMemo(
+    () =>
+      svgContent
+        ? renderSafeSvgToReact(svgContent, {
+            ariaLabel: svgPrompt || 'Generated study diagram',
+            className: 'w-full h-auto max-h-[440px] block',
+          })
+        : null,
+    [svgContent, svgPrompt]
   );
 
   const handleSpeakSectionSnippet = useCallback(
@@ -954,10 +978,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white overflow-hidden">
               {msg.generatedImage.svgContent ? (
                 <div className="w-full p-2 sm:p-3 flex items-center justify-center bg-white">
-                  {renderSafeSvgToReact(msg.generatedImage.svgContent, {
-                    ariaLabel: msg.generatedImage.prompt || 'Generated study diagram',
-                    className: 'w-full h-auto max-h-[440px] block',
-                  }) || (
+                  {renderedSafeSvg || (
                     <div className="py-8 px-4 text-center text-xs text-slate-500">
                       Diagram preview unavailable. Ask Cadence to regenerate or adjust this diagram.
                     </div>
@@ -1057,17 +1078,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const activeQuery = isSearchOpen ? searchQuery.trim() : '';
   const deferredQuery = useDeferredValue(activeQuery);
-
-  const markdownRehypePlugins = useMemo(() => {
-    if (!deferredQuery) return BASE_REHYPE_PLUGINS;
-    const lower = deferredQuery.toLowerCase();
-    return [
-      rehypeKatex,
-      () => (tree: unknown) => {
-        highlightHastTree(tree as HastNode, deferredQuery, lower);
-      },
-    ] as NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
-  }, [deferredQuery]);
+  const lowerDeferredQuery = useMemo(() => deferredQuery.toLowerCase(), [deferredQuery]);
+  const prevMessageCountRef = useRef(messages.length);
 
   const updateScrollButtonVisibility = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -1093,11 +1105,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, []);
 
   useEffect(() => {
+    const prevCount = prevMessageCountRef.current;
+    prevMessageCountRef.current = messages.length;
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom <= 250) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: prevCount === 0 && messages.length > 1 ? 'auto' : 'smooth',
+      });
     }
   }, [messages.length, isSending]);
 
@@ -1107,9 +1124,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [messages.length, isSending, isSearchOpen, updateScrollButtonVisibility]);
 
   useEffect(() => {
-    window.addEventListener('resize', updateScrollButtonVisibility, { passive: true });
-    return () => window.removeEventListener('resize', updateScrollButtonVisibility);
-  }, [updateScrollButtonVisibility]);
+    window.addEventListener('resize', handleContainerScroll, { passive: true });
+    return () => window.removeEventListener('resize', handleContainerScroll);
+  }, [handleContainerScroll]);
 
   useEffect(() => {
     if (isSearchOpen) {
@@ -1374,12 +1391,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         ) : (
           <div className="space-y-4 sm:space-y-5">
-            {messages.map((msg) =>
-              msg.role === 'user' ? (
+            {messages.map((msg) => {
+              const msgHighlightQuery =
+                lowerDeferredQuery && msg.text.toLowerCase().includes(lowerDeferredQuery)
+                  ? deferredQuery
+                  : '';
+              return msg.role === 'user' ? (
                 <UserMessageCard
                   key={msg.id}
                   msg={msg}
-                  activeQuery={deferredQuery}
+                  activeQuery={msgHighlightQuery}
                   isSending={isSending}
                   onResendMessage={onResendMessage}
                   onRetryMessage={onRetryMessage}
@@ -1394,15 +1415,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   getAudioTimeSnapshot={getAudioTimeSnapshot}
                   isLoadingVoice={loadingMessageId === msg.id}
                   speechSupported={speechSupported}
-                  markdownRehypePlugins={markdownRehypePlugins}
+                  searchHighlightQuery={msgHighlightQuery}
                   onSpeakMessage={onSpeakMessage}
                   onSpeakSection={onSpeakSection}
                   onTogglePlayPause={onTogglePlayPause}
                   onSeekAudio={onSeekAudio}
                   onQuickPrompt={onQuickPrompt}
                 />
-              )
-            )}
+              );
+            })}
 
             {isSending && (
               <div

@@ -360,7 +360,7 @@ export const MermaidDiagram = memo(function MermaidDiagram({ chart }: MermaidDia
       {/* Fullscreen Interactive Modal */}
       {isExpanded && svg && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/70 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/75"
           role="dialog"
           aria-modal="true"
           aria-label={diagramTitle}

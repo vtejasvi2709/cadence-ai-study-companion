@@ -347,9 +347,9 @@ function StudyBuddyApp() {
 
   const {
     isRecording,
-    recordingSeconds,
-    liveTranscript,
     error: recorderError,
+    subscribeRecorderStatus,
+    getRecorderStatusSnapshot,
     startRecording,
     stopRecording,
     cancelRecording,
@@ -776,7 +776,28 @@ function StudyBuddyApp() {
               merged.push(item);
             }
           }
-          return merged.sort((a, b) => a.createdAtMs - b.createdAtMs);
+          merged.sort((a, b) => a.createdAtMs - b.createdAtMs);
+          if (
+            merged.length === prev.length &&
+            merged.every((m, idx) => {
+              const p = prev[idx];
+              return (
+                p.id === m.id &&
+                p.text === m.text &&
+                p.role === m.role &&
+                p.createdAtMs === m.createdAtMs &&
+                p.isCheckIn === m.isCheckIn &&
+                p.isNudge === m.isNudge &&
+                p.sendFailed === m.sendFailed &&
+                p.attachments === m.attachments &&
+                p.generatedImage === m.generatedImage &&
+                JSON.stringify(p.quiz ?? null) === JSON.stringify(m.quiz ?? null)
+              );
+            })
+          ) {
+            return prev;
+          }
+          return merged;
         });
       },
       (err) => {
@@ -1391,8 +1412,9 @@ function StudyBuddyApp() {
   const {
     isActive: isLiveTalkActive,
     status: liveTalkStatus,
-    liveTranscript: liveTalkTranscript,
     error: liveTalkError,
+    subscribeLiveTranscript,
+    getLiveTranscriptSnapshot,
     startCall: startLiveTalkCall,
     endCall: endLiveTalk,
     clearError: clearLiveTalkError,
@@ -1510,7 +1532,7 @@ function StudyBuddyApp() {
       }
       try {
         await deleteStudySession(user.uid, sessionId);
-        if (isDeletingActive || sessionId === activeSessionId) {
+        if (sessionId === activeSessionIdRef.current) {
           handleClearOrNewSession();
         }
       } catch (err) {
@@ -1525,7 +1547,7 @@ function StudyBuddyApp() {
         deletingSessionIdsRef.current.delete(sessionId);
       }
     },
-    [user, activeSessionId, handleClearOrNewSession]
+    [user, handleClearOrNewSession]
   );
 
   const handleDeleteMemory = useCallback(async (id: string) => {
@@ -1816,12 +1838,13 @@ function StudyBuddyApp() {
           <MultimodalComposer
             isSending={isSending}
             isRecording={isRecording}
-            recordingSeconds={recordingSeconds}
+            subscribeRecorderStatus={subscribeRecorderStatus}
+            getRecorderStatusSnapshot={getRecorderStatusSnapshot}
             recorderError={recorderError}
-            liveTranscript={liveTranscript}
             isLiveTalkActive={isLiveTalkActive}
             liveTalkStatus={liveTalkStatus}
-            liveTalkTranscript={liveTalkTranscript}
+            subscribeLiveTranscript={subscribeLiveTranscript}
+            getLiveTranscriptSnapshot={getLiveTranscriptSnapshot}
             liveTalkError={liveTalkError}
             hasStudyContext={messages.length > 0 || activeTopic.trim().length > 0}
             isSketchpadOpen={sketchpadOpen}

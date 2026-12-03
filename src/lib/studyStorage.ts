@@ -19,6 +19,9 @@ import {
   auth,
   db,
   handleFirestoreError,
+  isSdkChannelDegraded,
+  markSdkChannelDegraded,
+  markSdkChannelHealthy,
   OperationType,
   reportFirestoreError,
 } from './firebase';
@@ -57,7 +60,7 @@ function enqueueSessionWrite<T>(key: string, task: () => Promise<T>): Promise<T>
   return next;
 }
 
-const SDK_OP_TIMEOUT_MS = 6000;
+const SDK_OP_TIMEOUT_MS = 11000;
 
 function withSdkTimeout<T>(promise: Promise<T>, timeoutMs = SDK_OP_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -131,9 +134,20 @@ async function ensureUserProfileViaRest(
   }
 
   const docUrl = `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}`;
-  const res = await fetch(docUrl, {
+  let res = await fetch(docUrl, {
     headers: { Authorization: `Bearer ${idToken}` },
   });
+
+  if (res.status === 401 || res.status === 403) {
+    try {
+      idToken = await currentUser.getIdToken(true);
+      res = await fetch(docUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+    } catch {
+      // Keep original status
+    }
+  }
 
   if (res.ok) {
     const docData = (await res.json()) as FirestoreRestDoc;
@@ -153,33 +167,44 @@ async function ensureUserProfileViaRest(
   }
 
   if (res.status === 404) {
-    const commitRes = await fetch(`${FIRESTORE_REST_BASE}:commit`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        writes: [
-          {
-            update: {
-              name: `${FIRESTORE_DOC_ROOT}/users/${uid}`,
-              fields: {
-                uid: { stringValue: uid },
-                displayName: { stringValue: cleanName },
-                totalCompletedPomodoros: { integerValue: '0' },
-                totalFocusMinutes: { integerValue: '0' },
+    const sendProfileCommit = (token: string) =>
+      fetch(`${FIRESTORE_REST_BASE}:commit`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          writes: [
+            {
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${uid}`,
+                fields: {
+                  uid: { stringValue: uid },
+                  displayName: { stringValue: cleanName },
+                  totalCompletedPomodoros: { integerValue: '0' },
+                  totalFocusMinutes: { integerValue: '0' },
+                },
               },
+              currentDocument: { exists: false },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
             },
-            currentDocument: { exists: false },
-            updateTransforms: [
-              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        ],
-      }),
-    });
+          ],
+        }),
+      });
+
+    let commitRes = await sendProfileCommit(idToken);
+    if (commitRes.status === 401 || commitRes.status === 403) {
+      try {
+        idToken = await currentUser.getIdToken(true);
+        commitRes = await sendProfileCommit(idToken);
+      } catch {
+        // Keep original status
+      }
+    }
 
     if (commitRes.ok) {
       return { totalCompletedPomodoros: 0, totalFocusMinutes: 0 };
@@ -226,9 +251,19 @@ async function createStudySessionViaRest(
   }
 
   const docUrl = `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}/sessions/${encodeURIComponent(cleanId)}`;
-  const checkRes = await fetch(docUrl, {
+  let checkRes = await fetch(docUrl, {
     headers: { Authorization: `Bearer ${idToken}` },
   });
+  if (checkRes.status === 401 || checkRes.status === 403) {
+    try {
+      idToken = await currentUser.getIdToken(true);
+      checkRes = await fetch(docUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+    } catch {
+      // Keep original status
+    }
+  }
   if (checkRes.ok) {
     return true;
   }
@@ -236,34 +271,45 @@ async function createStudySessionViaRest(
     throw new Error('Missing or insufficient permissions.');
   }
 
-  const commitRes = await fetch(`${FIRESTORE_REST_BASE}:commit`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: `${FIRESTORE_DOC_ROOT}/users/${uid}/sessions/${cleanId}`,
-            fields: {
-              id: { stringValue: cleanId },
-              userId: { stringValue: uid },
-              title: { stringValue: title },
-              topic: { stringValue: topic },
-              completedPomodoros: { integerValue: '0' },
+  const sendSessionCommit = (token: string) =>
+    fetch(`${FIRESTORE_REST_BASE}:commit`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/users/${uid}/sessions/${cleanId}`,
+              fields: {
+                id: { stringValue: cleanId },
+                userId: { stringValue: uid },
+                title: { stringValue: title },
+                topic: { stringValue: topic },
+                completedPomodoros: { integerValue: '0' },
+              },
             },
+            currentDocument: { exists: false },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
           },
-          currentDocument: { exists: false },
-          updateTransforms: [
-            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-          ],
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    });
+
+  let commitRes = await sendSessionCommit(idToken);
+  if (commitRes.status === 401 || commitRes.status === 403) {
+    try {
+      idToken = await currentUser.getIdToken(true);
+      commitRes = await sendSessionCommit(idToken);
+    } catch {
+      // Keep original status
+    }
+  }
 
   if (commitRes.status === 403) {
     throw new Error('Missing or insufficient permissions.');
@@ -338,11 +384,11 @@ async function saveChatMessageViaRest(
     };
   }
 
-  const commitWrite = () =>
+  const commitWrite = (token: string) =>
     fetch(`${FIRESTORE_REST_BASE}:commit`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${idToken}`,
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -361,7 +407,16 @@ async function saveChatMessageViaRest(
       }),
     });
 
-  let commitRes = await commitWrite();
+  let commitRes = await commitWrite(idToken);
+
+  if (commitRes.status === 401 || commitRes.status === 403) {
+    try {
+      idToken = await currentUser.getIdToken(true);
+      commitRes = await commitWrite(idToken);
+    } catch {
+      // Keep original status
+    }
+  }
 
   if (commitRes.status === 403) {
     const msgCheckUrl = `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}/sessions/${encodeURIComponent(cleanSessionId)}/messages/${encodeURIComponent(cleanMsgId)}`;
@@ -384,7 +439,7 @@ async function saveChatMessageViaRest(
         clampString(String(sessionFallback?.topic ?? '').trim(), 200)
       );
       if (recreated) {
-        commitRes = await commitWrite();
+        commitRes = await commitWrite(idToken);
       }
     }
   }
@@ -449,6 +504,20 @@ export async function ensureUserProfile(
   const userPath = `users/${uid}`;
   const ref = doc(db, 'users', uid);
   const cleanName = clampString(displayName.trim() || 'Student', 120);
+
+  if (isSdkChannelDegraded()) {
+    try {
+      const restProfile = await ensureUserProfileViaRest(uid, cleanName);
+      if (restProfile) {
+        return restProfile;
+      }
+    } catch (restErr) {
+      if (!isOfflineOrUnavailableError(restErr)) {
+        handleFirestoreError(restErr, OperationType.WRITE, userPath);
+      }
+    }
+  }
+
   try {
     const snap = await withSdkTimeout(getDoc(ref));
     if (!snap.exists()) {
@@ -462,8 +531,10 @@ export async function ensureUserProfile(
           updatedAt: serverTimestamp(),
         })
       );
+      markSdkChannelHealthy();
       return { totalCompletedPomodoros: 0, totalFocusMinutes: 0 };
     }
+    markSdkChannelHealthy();
     const data = snap.data();
     return {
       totalCompletedPomodoros: Number(data.totalCompletedPomodoros || 0),
@@ -471,6 +542,7 @@ export async function ensureUserProfile(
     };
   } catch (err) {
     if (isOfflineOrUnavailableError(err)) {
+      markSdkChannelDegraded();
       try {
         const restProfile = await ensureUserProfileViaRest(uid, cleanName);
         if (restProfile) {
@@ -548,6 +620,7 @@ export function subscribeUserSessions(
   return onSnapshot(
     q,
     (snapshot) => {
+      markSdkChannelHealthy();
       const items: StudySession[] = snapshot.docs
         .map((d): StudySession => {
           const data = d.data({ serverTimestamps: 'estimate' });
@@ -565,6 +638,7 @@ export function subscribeUserSessions(
     },
     (error) => {
       if (isOfflineOrUnavailableError(error)) {
+        markSdkChannelDegraded();
         console.warn('Session history listener waiting for Firestore connection.');
         return;
       }
@@ -592,6 +666,7 @@ export function subscribeSessionMessages(
   return onSnapshot(
     q,
     (snapshot) => {
+      markSdkChannelHealthy();
       const items: ChatMessage[] = snapshot.docs
         .map((d): ChatMessage => {
           const data = d.data({ serverTimestamps: 'estimate' });
@@ -612,6 +687,7 @@ export function subscribeSessionMessages(
     },
     (error) => {
       if (isOfflineOrUnavailableError(error)) {
+        markSdkChannelDegraded();
         console.warn('Session messages listener waiting for Firestore connection.');
         return;
       }
@@ -643,9 +719,22 @@ export async function createStudySession(
   const cleanTopic = clampString(topic.trim(), 200);
 
   const runCreate = async (): Promise<boolean> => {
+    if (isSdkChannelDegraded()) {
+      try {
+        const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
+        if (synced) return true;
+      } catch (restErr) {
+        if (!isOfflineOrUnavailableError(restErr)) {
+          handleFirestoreError(restErr, OperationType.CREATE, path);
+        }
+        return false;
+      }
+    }
+
     const attemptWrite = async () => {
       const snap = await withSdkTimeout(getDocFromServer(sessionRef));
       if (snap.exists()) {
+        markSdkChannelHealthy();
         return true;
       }
       await withSdkTimeout(
@@ -659,6 +748,7 @@ export async function createStudySession(
           updatedAt: serverTimestamp(),
         })
       );
+      markSdkChannelHealthy();
       return true;
     };
 
@@ -666,6 +756,7 @@ export async function createStudySession(
       return await attemptWrite();
     } catch (err) {
       if (isOfflineOrUnavailableError(err)) {
+        markSdkChannelDegraded();
         try {
           const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
           if (synced) return true;
@@ -683,6 +774,13 @@ export async function createStudySession(
           return await attemptWrite();
         } catch (retryErr) {
           if (isOfflineOrUnavailableError(retryErr)) {
+            markSdkChannelDegraded();
+            try {
+              const synced = await createStudySessionViaRest(uid, cleanId, cleanTitle, cleanTopic);
+              if (synced) return true;
+            } catch {
+              return false;
+            }
             return false;
           }
           handleFirestoreError(retryErr, OperationType.CREATE, path);
@@ -774,10 +872,31 @@ export async function saveChatMessage(
       docPayload.quiz = sanitizeQuizForFirestore(message.quiz);
     }
 
+    if (isSdkChannelDegraded()) {
+      try {
+        const synced = await saveChatMessageViaRest(
+          uid,
+          cleanSessionId,
+          cleanMsgId,
+          message,
+          sessionFallback
+        );
+        if (synced) return;
+      } catch (restErr) {
+        if (!isOfflineOrUnavailableError(restErr)) {
+          handleFirestoreError(restErr, OperationType.CREATE, path);
+        }
+        console.warn('Firestore is offline; message persistence deferred.');
+        return;
+      }
+    }
+
     try {
       await withSdkTimeout(setDoc(msgRef, docPayload));
+      markSdkChannelHealthy();
     } catch (err) {
       if (isOfflineOrUnavailableError(err)) {
+        markSdkChannelDegraded();
         try {
           const synced = await saveChatMessageViaRest(
             uid,
@@ -802,6 +921,7 @@ export async function saveChatMessage(
         try {
           const existingMsgSnap = await withSdkTimeout(getDocFromServer(msgRef));
           if (existingMsgSnap.exists()) {
+            markSdkChannelHealthy();
             return;
           }
         } catch {
@@ -822,9 +942,25 @@ export async function saveChatMessage(
             }
           }
           await withSdkTimeout(setDoc(msgRef, docPayload));
+          markSdkChannelHealthy();
           return;
         } catch (retryErr) {
           if (isOfflineOrUnavailableError(retryErr)) {
+            markSdkChannelDegraded();
+            try {
+              const synced = await saveChatMessageViaRest(
+                uid,
+                cleanSessionId,
+                cleanMsgId,
+                message,
+                sessionFallback
+              );
+              if (synced) return;
+            } catch (restErr) {
+              if (!isOfflineOrUnavailableError(restErr)) {
+                handleFirestoreError(restErr, OperationType.CREATE, path);
+              }
+            }
             console.warn('Firestore is offline during message retry; persistence deferred.');
             return;
           }

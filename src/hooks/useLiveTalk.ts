@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { EnergyLevel, PomodoroMode, TutorPersonality, VoiceGender } from '../types/study';
 
 export type LiveTalkStatus = 'idle' | 'listening' | 'thinking' | 'speaking';
+
+export function useLiveTalkTranscript(
+  subscribe: (listener: () => void) => () => void,
+  getSnapshot: () => string
+): string {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 export interface LiveTurnResult {
   isSilence: boolean;
@@ -41,6 +48,60 @@ const INPUT_TARGET_SAMPLE_RATE = 16000;
 const SILENCE_HANGOVER_MS = 950;
 const MAX_FALLBACK_TURN_MS = 45000;
 const RMS_POLL_INTERVAL_MS = 60;
+const WORKLET_PROCESSOR_NAME = 'cadence-mic-capture-processor';
+
+const WORKLET_MODULE_SOURCE = `
+class CadenceMicCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buffer = new Float32Array(2048);
+    this._offset = 0;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0] || input[0].length === 0) return true;
+    const ch = input[0];
+    let pos = 0;
+    while (pos < ch.length) {
+      const remaining = this._buffer.length - this._offset;
+      const copyLen = Math.min(remaining, ch.length - pos);
+      this._buffer.set(ch.subarray(pos, pos + copyLen), this._offset);
+      this._offset += copyLen;
+      pos += copyLen;
+      if (this._offset >= this._buffer.length) {
+        const out = this._buffer;
+        this.port.postMessage(out, [out.buffer]);
+        this._buffer = new Float32Array(2048);
+        this._offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('${WORKLET_PROCESSOR_NAME}', CadenceMicCaptureProcessor);
+`;
+
+const workletLoadedContexts = new WeakSet<AudioContext>();
+const workletLoadingPromises = new WeakMap<AudioContext, Promise<void>>();
+
+async function ensureMicWorkletLoaded(ctx: AudioContext): Promise<void> {
+  if (workletLoadedContexts.has(ctx)) return;
+  const inflight = workletLoadingPromises.get(ctx);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    const blob = new Blob([WORKLET_MODULE_SOURCE], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    try {
+      await ctx.audioWorklet.addModule(url);
+      workletLoadedContexts.add(ctx);
+    } finally {
+      URL.revokeObjectURL(url);
+      workletLoadingPromises.delete(ctx);
+    }
+  })();
+  workletLoadingPromises.set(ctx, promise);
+  return promise;
+}
 
 function getAudioContextConstructor(): typeof AudioContext | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -97,7 +158,7 @@ function float32To16kPcmBase64(input: Float32Array, inputSampleRate: number): st
 
   const bytes = new Uint8Array(buffer);
   let binary = '';
-  const chunkSize = 0x8000;
+  const chunkSize = 0x4000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
@@ -127,8 +188,25 @@ export function useLiveTalk({
 }: UseLiveTalkOptions) {
   const [isActive, setIsActive] = useState(false);
   const [status, setStatus] = useState<LiveTalkStatus>('idle');
-  const [liveTranscript, setLiveTranscript] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const liveTranscriptRef = useRef('');
+  const transcriptListenersRef = useRef<Set<() => void>>(new Set());
+
+  const setLiveTranscript = useCallback((nextTranscript: string) => {
+    if (liveTranscriptRef.current === nextTranscript) return;
+    liveTranscriptRef.current = nextTranscript;
+    transcriptListenersRef.current.forEach((listener) => listener());
+  }, []);
+
+  const subscribeLiveTranscript = useCallback((listener: () => void) => {
+    transcriptListenersRef.current.add(listener);
+    return () => {
+      transcriptListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const getLiveTranscriptSnapshot = useCallback(() => liveTranscriptRef.current, []);
 
   const isActiveRef = useRef(false);
   const sessionGenRef = useRef(0);
@@ -142,6 +220,7 @@ export function useLiveTalk({
 
   // Direct WebSocket live streaming refs
   const wsRef = useRef<WebSocket | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
   const silentGainRef = useRef<GainNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -329,6 +408,16 @@ export function useLiveTalk({
       }
     }
 
+    if (workletNodeRef.current) {
+      workletNodeRef.current.port.onmessage = null;
+      try {
+        workletNodeRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      workletNodeRef.current = null;
+    }
+
     if (processorNodeRef.current) {
       processorNodeRef.current.onaudioprocess = null;
       try {
@@ -382,7 +471,7 @@ export function useLiveTalk({
     setIsActive(false);
     setStatus('idle');
     setLiveTranscript('');
-  }, [stopAllHardware]);
+  }, [setLiveTranscript, stopAllHardware]);
 
   useEffect(() => {
     return () => {
@@ -636,7 +725,7 @@ export function useLiveTalk({
         }
       }, RMS_POLL_INTERVAL_MS);
     },
-    [clearTurnTimers, endCall, getOrCreateInputAudioContext]
+    [clearTurnTimers, endCall, getOrCreateInputAudioContext, setLiveTranscript]
   );
 
   // Primary direct real-time WebSocket streaming session (zero timeout drops, immediate chunk playback)
@@ -670,6 +759,15 @@ export function useLiveTalk({
       let switchedToFallback = false;
 
       const detachMicGraph = () => {
+        if (workletNodeRef.current) {
+          workletNodeRef.current.port.onmessage = null;
+          try {
+            workletNodeRef.current.disconnect();
+          } catch {
+            // Ignore
+          }
+          workletNodeRef.current = null;
+        }
         if (processorNodeRef.current) {
           processorNodeRef.current.onaudioprocess = null;
           try {
@@ -697,10 +795,14 @@ export function useLiveTalk({
         }
       };
 
-      const startMicStreaming = () => {
-        if (!isActiveRef.current || gen !== sessionGenRef.current) return;
-        detachMicGraph();
-
+      const startLegacyScriptProcessor = () => {
+        if (
+          !isActiveRef.current ||
+          gen !== sessionGenRef.current ||
+          wsRef.current !== ws
+        ) {
+          return;
+        }
         const source = inputCtx.createMediaStreamSource(stream);
         const processor = inputCtx.createScriptProcessor(4096, 1, 1);
         const silentGain = inputCtx.createGain();
@@ -733,6 +835,73 @@ export function useLiveTalk({
         sourceNodeRef.current = source;
         processorNodeRef.current = processor;
         silentGainRef.current = silentGain;
+      };
+
+      const startMicStreaming = () => {
+        if (!isActiveRef.current || gen !== sessionGenRef.current) return;
+        detachMicGraph();
+
+        const canUseWorklet =
+          typeof AudioWorkletNode !== 'undefined' && Boolean(inputCtx.audioWorklet);
+
+        if (!canUseWorklet) {
+          startLegacyScriptProcessor();
+          return;
+        }
+
+        void (async () => {
+          try {
+            await ensureMicWorkletLoaded(inputCtx);
+            if (
+              !isActiveRef.current ||
+              gen !== sessionGenRef.current ||
+              wsRef.current !== ws ||
+              ws.readyState === WebSocket.CLOSED ||
+              ws.readyState === WebSocket.CLOSING
+            ) {
+              return;
+            }
+            const source = inputCtx.createMediaStreamSource(stream);
+            const workletNode = new AudioWorkletNode(inputCtx, WORKLET_PROCESSOR_NAME, {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              channelCount: 1,
+            });
+            const silentGain = inputCtx.createGain();
+            silentGain.gain.value = 0;
+            const actualSampleRate = inputCtx.sampleRate || INPUT_TARGET_SAMPLE_RATE;
+
+            workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
+              if (
+                !isActiveRef.current ||
+                gen !== sessionGenRef.current ||
+                ws.readyState !== WebSocket.OPEN ||
+                ws.bufferedAmount > 65536
+              ) {
+                return;
+              }
+              const channelData = event.data;
+              if (!channelData || channelData.length === 0) return;
+              const base64Pcm = float32To16kPcmBase64(channelData, actualSampleRate);
+              try {
+                ws.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
+              } catch {
+                // Ignore send error
+              }
+            };
+
+            source.connect(workletNode);
+            workletNode.connect(silentGain);
+            silentGain.connect(inputCtx.destination);
+
+            sourceNodeRef.current = source;
+            workletNodeRef.current = workletNode;
+            silentGainRef.current = silentGain;
+          } catch {
+            detachMicGraph();
+            startLegacyScriptProcessor();
+          }
+        })();
       };
 
       const flushPendingTurn = () => {
@@ -896,6 +1065,7 @@ export function useLiveTalk({
       endCall,
       getOrCreateInputAudioContext,
       schedulePcm24kChunk,
+      setLiveTranscript,
       startFallbackListeningTurn,
       stopScheduledAudio,
     ]
@@ -987,6 +1157,7 @@ export function useLiveTalk({
     endCall,
     getOrCreateInputAudioContext,
     getOrCreateOutputAudioContext,
+    setLiveTranscript,
     startRealtimeStream,
     stopAllHardware,
   ]);
@@ -998,8 +1169,9 @@ export function useLiveTalk({
   return {
     isActive,
     status,
-    liveTranscript,
     error,
+    subscribeLiveTranscript,
+    getLiveTranscriptSnapshot,
     startCall,
     endCall,
     clearError,

@@ -1,11 +1,48 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AttachmentItem } from '../types/study';
+
+export interface VoiceRecorderSnapshot {
+  recordingSeconds: number;
+  liveTranscript: string;
+}
+
+export function useVoiceRecorderStatus(
+  subscribe: (listener: () => void) => () => void,
+  getSnapshot: () => VoiceRecorderSnapshot
+): VoiceRecorderSnapshot {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 export function useVoiceRecorder() {
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [liveTranscript, setLiveTranscript] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const snapshotRef = useRef<VoiceRecorderSnapshot>({
+    recordingSeconds: 0,
+    liveTranscript: '',
+  });
+  const listenersRef = useRef<Set<() => void>>(new Set());
+
+  const emitSnapshot = useCallback((nextSeconds: number, nextTranscript: string) => {
+    const prev = snapshotRef.current;
+    if (prev.recordingSeconds === nextSeconds && prev.liveTranscript === nextTranscript) {
+      return;
+    }
+    snapshotRef.current = {
+      recordingSeconds: nextSeconds,
+      liveTranscript: nextTranscript,
+    };
+    listenersRef.current.forEach((listener) => listener());
+  }, []);
+
+  const subscribeRecorderStatus = useCallback((listener: () => void) => {
+    listenersRef.current.add(listener);
+    return () => {
+      listenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const getRecorderStatusSnapshot = useCallback(() => snapshotRef.current, []);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -49,8 +86,8 @@ export function useVoiceRecorder() {
       return;
     }
     setError(null);
-    setLiveTranscript('');
     transcriptRef.current = '';
+    emitSnapshot(0, '');
 
     if (
       !navigator.mediaDevices ||
@@ -113,7 +150,7 @@ export function useVoiceRecorder() {
             const full = (finalStr + (interimStr ? ' ' + interimStr : '')).trim();
             if (full) {
               transcriptRef.current = full;
-              setLiveTranscript(full);
+              emitSnapshot(snapshotRef.current.recordingSeconds, full);
             }
           };
 
@@ -168,16 +205,16 @@ export function useVoiceRecorder() {
       // and flushes all ondataavailable chunks before onstop fires.
       recorder.start();
       setIsRecording(true);
-      setRecordingSeconds(0);
+      emitSnapshot(0, transcriptRef.current);
 
       timerRef.current = window.setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
+        emitSnapshot(snapshotRef.current.recordingSeconds + 1, transcriptRef.current);
       }, 1000);
     } catch {
       cleanup();
       setError('Microphone access was denied. Please allow microphone permissions to record.');
     }
-  }, [cleanup]);
+  }, [cleanup, emitSnapshot]);
 
   const stopRecording = useCallback((): Promise<AttachmentItem | null> => {
     return new Promise((resolve) => {
@@ -205,7 +242,7 @@ export function useVoiceRecorder() {
         chunksRef.current = [];
         cleanup();
         setIsRecording(false);
-        setRecordingSeconds(0);
+        emitSnapshot(0, '');
         resolve(item);
       };
 
@@ -275,7 +312,7 @@ export function useVoiceRecorder() {
         finish(null);
       }
     });
-  }, [cleanup]);
+  }, [cleanup, emitSnapshot]);
 
   const cancelRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
@@ -301,12 +338,11 @@ export function useVoiceRecorder() {
       }
       recognitionRef.current = null;
     }
-    setLiveTranscript('');
     transcriptRef.current = '';
     cleanup();
     setIsRecording(false);
-    setRecordingSeconds(0);
-  }, [cleanup]);
+    emitSnapshot(0, '');
+  }, [cleanup, emitSnapshot]);
 
   const clearError = useCallback(() => {
     setError(null);
@@ -314,9 +350,9 @@ export function useVoiceRecorder() {
 
   return {
     isRecording,
-    recordingSeconds,
-    liveTranscript,
     error,
+    subscribeRecorderStatus,
+    getRecorderStatusSnapshot,
     startRecording,
     stopRecording,
     cancelRecording,
